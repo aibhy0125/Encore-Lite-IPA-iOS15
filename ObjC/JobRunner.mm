@@ -2,8 +2,8 @@
 #import "ELBridge.h"
 #import "TraceLog.h"
 #import "ComponentUpdater.h"
-#include "ZipIO.h"
 #import "SignFix.h"
+#include "ZipIO.h"
 #include "Core/ipa.h"
 #include "Core/rewrite.h"
 #include <compression.h>
@@ -17,81 +17,15 @@ void fail(NSString *message) {
     TraceLog(@"[ERROR] %@", m);
     @throw [NSException exceptionWithName:@"EncoreJobError" reason:m userInfo:nil];
 }
-// Embeds the official compatibility fix dylib (Keychain -34018 + AppGroup container + first-frame recovery)
-// into the target app, and adds a strong LC_LOAD_DYLIB so it loads automatically at launch without TrollFools.
-NSString *embedOfficialSideLoadFix(NSString *appDir, NSString *executable) {
-    NSFileManager *fm = NSFileManager.defaultManager;
-    NSString *src = [[NSBundle mainBundle] pathForResource:@"EncoreSideLoadFix" ofType:@"dylib"];
-    if (!src.length || ![fm fileExistsAtPath:src]) fail(@"转换工具内缺少正式修复库 EncoreSideLoadFix.dylib");
-
-    NSString *dstDir = [appDir stringByAppendingPathComponent:@"Frameworks/e"];
-    if (![fm createDirectoryAtPath:dstDir withIntermediateDirectories:YES attributes:nil error:nil])
-        fail(@"创建 Frameworks/e 失败");
-    NSString *dst = [dstDir stringByAppendingPathComponent:@"EncoreSideLoadFix.dylib"];
-    [fm removeItemAtPath:dst error:nil];
-    if (![fm copyItemAtPath:src toPath:dst error:nil]) fail(@"复制 EncoreSideLoadFix.dylib 到目标应用失败");
-    chmod(dst.fileSystemRepresentation, 0755);
-
-    // Enable Files app visibility of Documents/ so user can inspect Documents/EncoreFix/fix_log.txt if needed.
-    NSString *plistPath = [appDir stringByAppendingPathComponent:@"Info.plist"];
-    NSMutableDictionary *plist = [[NSMutableDictionary alloc] initWithContentsOfFile:plistPath];
-    if (plist) {
-        plist[@"UIFileSharingEnabled"] = @YES;
-        plist[@"LSSupportsOpeningDocumentsInPlace"] = @YES;
-        [plist writeToFile:plistPath atomically:YES];
-    }
-
-    // Ensure large Bytes allocations (>32MB) can map scratch files on this thread.
-    NSString *scratchDir = [NSTemporaryDirectory() stringByAppendingPathComponent:@"EncoreFixScratch"];
-    [fm createDirectoryAtPath:scratchDir withIntermediateDirectories:YES attributes:nil error:nil];
-    encore_scratch = scratchDir.fileSystemRepresentation;
-
-    NSString *exePath = [appDir stringByAppendingPathComponent:executable];
-    NSData *raw = [NSData dataWithContentsOfFile:exePath];
-    if (raw.length < 64) { encore_scratch.clear(); fail(@"主程序读取失败，无法写入修复库加载命令"); }
-
-    std::string loadPath = "@loader_path/Frameworks/e/EncoreSideLoadFix.dylib";
-    Bytes patched;
-    try {
-        Bytes input(raw.length);
-        memcpy(input.data(), raw.bytes, raw.length);
-        patched = ensureMainLoadDylib(std::move(input), loadPath);
-    } catch (const std::exception &e) {
-        encore_scratch.clear();
-        fail([NSString stringWithFormat:@"向主程序写入修复库加载命令失败: %s", e.what()]);
-    }
-    encore_scratch.clear();
-
-    NSData *outData = [NSData dataWithBytes:patched.data() length:patched.size()];
-    if (![outData writeToFile:exePath atomically:YES]) {
-        fail(@"写回主程序失败");
-    }
-    chmod(exePath.fileSystemRepresentation, 0755);
-
-    // Verify LC_LOAD_DYLIB / LC_LOAD_WEAK_DYLIB entry exists in final bytes.
-    const uint8_t *p = (const uint8_t *)outData.bytes;
-    uint32_t ncmds = 0; memcpy(&ncmds, p + 16, 4);
-    size_t off = 32; BOOL found = NO;
-    for (uint32_t i = 0; i < ncmds && off + 24 <= outData.length; i++) {
-        uint32_t cmd = 0, csz = 0; memcpy(&cmd, p + off, 4); memcpy(&csz, p + off + 4, 4);
-        if (csz < 8 || (csz % 8) != 0 || off + csz > outData.length) break;
-        if ((cmd == 0xC || cmd == 0x80000018) && csz >= 24) {
-            uint32_t noff = 0; memcpy(&noff, p + off + 8, 4);
-            if (noff >= 24 && noff < csz && loadPath == (const char *)(p + off + noff)) found = YES;
-        }
-        off += csz;
-    }
-    if (!found) fail(@"加载命令写入后校验未通过");
-    TraceLog(@"已嵌入正式修复库 Frameworks/e/EncoreSideLoadFix.dylib 并写入强加载命令 (%@)", [NSString stringWithUTF8String:loadPath.c_str()]);
-    return @"已内置正式兼容修复（Keychain -34018 / App Group 权限回退 / 首屏自动恢复），无诊断弹窗";
-}
 void checkOk(BOOL ok, NSError *error, NSString *fallback) {
     if (!ok) fail(error.localizedDescription ?: fallback);
 }
 bool safeComponent(NSString *name) {
+    if (![name isKindOfClass:[NSString class]]) return false;
     return name.length > 0 && ![name isEqualToString:@"."] && ![name isEqualToString:@".."] &&
         [name rangeOfString:@"/"].location == NSNotFound &&
-        [name rangeOfString:@"\\"].location == NSNotFound;
+        [name rangeOfString:@"\\"].location == NSNotFound &&
+        [name rangeOfString:@"\0"].location == NSNotFound;
 }
 void doZipExtract(const std::string &zipPath, const std::string &prefix, const std::string &dest) {
     TraceLog(@"解压 ZIP 开始");
@@ -134,131 +68,132 @@ NSURL *resultsRoot() {
     return [caches URLByAppendingPathComponent:@"EncoreExports" isDirectory:YES];
 }
 
-void decodeXZ(NSString *src, NSString *dst, uint64_t expected) {
-    TraceLog(@"decodeXZ 开始");
-    FILE *in = fopen(src.UTF8String, "rb");
-    if (!in) fail(@"无法读取内置兼容组件");
-    if (access(dst.UTF8String, F_OK) == 0) unlink(dst.UTF8String);
-    FILE *out = fopen(dst.UTF8String, "wb");
-    if (!out) { fclose(in); fail(@"无法创建临时组件文件"); }
-
-    compression_stream stream{};
-    if (compression_stream_init(&stream, COMPRESSION_STREAM_DECODE, COMPRESSION_LZMA) != COMPRESSION_STATUS_OK) {
-        fclose(in); fclose(out);
-        fail(@"无法初始化 LZMA 解码器");
-    }
-    const size_t cap = 256 << 10;
-    uint8_t *inBuf = (uint8_t *)malloc(cap);
-    uint8_t *outBuf = (uint8_t *)malloc(cap);
-    uint64_t total = 0;
-    bool eof = false;
-    NSString *errMsg = nil;
-
-    while (true) {
-        if (stream.src_size == 0 && !eof) {
-            size_t r = fread(inBuf, 1, cap, in);
-            if (r == 0) {
-                if (ferror(in)) { errMsg = @"读取兼容组件失败"; break; }
-                eof = true;
-            } else {
-                stream.src_ptr = inBuf;
-                stream.src_size = (uint32_t)r;
-            }
-        }
-        stream.dst_ptr = outBuf;
-        stream.dst_size = (uint32_t)cap;
-        int flags = eof ? COMPRESSION_STREAM_FINALIZE : 0;
-        int st = compression_stream_process(&stream, flags);
-        if (st == COMPRESSION_STATUS_ERROR) { errMsg = @"兼容组件 LZMA 解压损坏"; break; }
-        size_t written = cap - stream.dst_size;
-        if (written) {
-            if (fwrite(outBuf, 1, written, out) != written) { errMsg = @"写入组件文件失败"; break; }
-            total += written;
-            if (total > expected) { errMsg = @"兼容组件解压超出预期大小"; break; }
-        }
-        if (st == COMPRESSION_STATUS_END) break;
-        if (eof && stream.src_size == 0 && st == COMPRESSION_STATUS_OK) break;
-    }
-
-    free(inBuf); free(outBuf);
-    fclose(in);
-    if (errMsg || total != expected || fflush(out) != 0) {
-        if (!errMsg) errMsg = [NSString stringWithFormat:@"兼容组件解压不完整 total=%llu", (unsigned long long)total];
-        fclose(out);
-        unlink(dst.UTF8String);
-        compression_stream_destroy(&stream);
-        fail(errMsg);
-    }
-    fclose(out);
-    compression_stream_destroy(&stream);
-    TraceLog(@"decodeXZ 完成，解压出 %llu 字节", (unsigned long long)total);
-}
-
 NSString *readBundleIdOrFail(NSString *app, NSDictionary<NSString *, id> **infoOut) {
     NSData *data = [NSData dataWithContentsOfFile:[app stringByAppendingPathComponent:@"Info.plist"]];
     NSDictionary *info = data ? [NSPropertyListSerialization propertyListWithData:data options:0 format:nil error:nil] : nil;
     if (![info isKindOfClass:NSDictionary.class]) fail([NSString stringWithFormat:@"无法读取 %@ 的 Info.plist", app.lastPathComponent]);
     if (infoOut) *infoOut = info;
     NSString *exe = info[@"CFBundleExecutable"], *bid = info[@"CFBundleIdentifier"];
-    if (![exe isKindOfClass:NSString.class] || !safeComponent(exe) ||
-        ![bid isKindOfClass:NSString.class] || bid.length == 0)
+    if (!safeComponent(exe) || ![bid isKindOfClass:NSString.class] || bid.length == 0)
         fail(@"主程序或 Bundle ID 无效");
     return exe;
 }
 
+// Mirrors nildeveloper App/IPAJob.swift expandTables(in:) verbatim for iOS 15 .loctable resources.
+NSInteger expandTablesInApp(NSString *app) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSError *err = nil;
+    NSArray<NSString *> *all = [fm subpathsOfDirectoryAtPath:app error:&err];
+    NSInteger count = 0;
+    for (NSString *rel in all) @autoreleasepool {
+        if (![rel.pathExtension isEqualToString:@"loctable"]) continue;
+        NSString *file = [app stringByAppendingPathComponent:rel];
+        NSDictionary *table = [NSDictionary dictionaryWithContentsOfURL:[NSURL fileURLWithPath:file]];
+        if (![table isKindOfClass:[NSDictionary class]]) continue;
+        NSString *name = [[file.lastPathComponent stringByDeletingPathExtension] copy];
+        if (!name.length) continue;
+        NSString *parentDir = file.stringByDeletingLastPathComponent;
+
+        for (NSString *language in table) @autoreleasepool {
+            if (![language isKindOfClass:[NSString class]]) continue;
+            if ([language isEqualToString:@"LocProvenance"] || !safeComponent(language)) continue;
+            if ([language rangeOfCharacterFromSet:[NSCharacterSet controlCharacterSet]].location != NSNotFound) continue;
+            NSDictionary *strings = table[language];
+            if (![strings isKindOfClass:[NSDictionary class]]) continue;
+
+            NSMutableDictionary *strOnly = [NSMutableDictionary dictionary];
+            NSMutableDictionary *dictOnly = [NSMutableDictionary dictionary];
+            for (id k in strings) {
+                if (![k isKindOfClass:[NSString class]]) continue;
+                id v = strings[k];
+                if ([v isKindOfClass:[NSString class]]) strOnly[k] = v;
+                else if ([v isKindOfClass:[NSDictionary class]]) dictOnly[k] = v;
+            }
+
+            NSString *folder = [parentDir stringByAppendingPathComponent:[language stringByAppendingString:@".lproj"]];
+            NSArray *pairs = @[ @[@"strings", strOnly], @[@"stringsdict", dictOnly] ];
+            for (NSArray *pair in pairs) {
+                NSString *ext = pair[0];
+                NSDictionary *values = pair[1];
+                if (values.count == 0) continue;
+                NSString *out = [folder stringByAppendingPathComponent:[NSString stringWithFormat:@"%@.%@", name, ext]];
+                if ([fm fileExistsAtPath:out]) continue;
+                if (![fm createDirectoryAtPath:folder withIntermediateDirectories:YES attributes:nil error:&err]) continue;
+                NSData *plistData = [NSPropertyListSerialization dataWithPropertyList:values format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil];
+                if (!plistData) continue;
+                NSError *werr = nil;
+                BOOL ok = [plistData writeToFile:out options:NSDataWritingWithoutOverwriting error:&werr];
+                if (ok) count++;
+            }
+        }
+    }
+    return count;
+}
+
+// Mirrors nildeveloper App/IPAJob.swift prepare(_:target:) step by step.
 NSMutableDictionary *prepareApp(NSString *app, uint32_t targetVersion, NSString **exeOut, NSMutableSet<NSString *> *removedOut) {
-    TraceLog(@"prepareApp 读取 Info.plist");
+    (void)removedOut;
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSMutableArray<NSString *> *removed = [NSMutableArray array];
     NSDictionary *mainInfo = nil;
     NSString *exe = readBundleIdOrFail(app, &mainInfo);
     NSString *bid = mainInfo[@"CFBundleIdentifier"];
-    TraceLog(@"主程序=%@ BundleID=%@", exe, bid);
-    NSFileManager *fm = NSFileManager.defaultManager;
+
     for (NSString *item in @[@"Frameworks/e", @"Frameworks/encore-lite"]) {
         if ([fm fileExistsAtPath:[app stringByAppendingPathComponent:item]])
-            fail([NSString stringWithFormat:@"应用已处理过或占用 %@，请使用未处理过的原始 IPA", item]);
+            fail([NSString stringWithFormat:@"应用已处理过或占用 %@，请使用原始 IPA", item]);
     }
     for (NSString *name in @[@"Watch", @"WatchKitSupport2", @"com.apple.WatchPlaceholder"]) {
-        NSString *p = [app stringByAppendingPathComponent:name];
-        if ([fm fileExistsAtPath:p]) {
-            if (![fm removeItemAtPath:p error:nil]) fail([NSString stringWithFormat:@"无法移除 %@", name]);
-            [removedOut addObject:name];
+        NSString *item = [app stringByAppendingPathComponent:name];
+        if ([fm fileExistsAtPath:item]) {
+            NSError *err = nil;
+            if (![fm removeItemAtPath:item error:&err]) fail([NSString stringWithFormat:@"无法移除 %@: %@", name, err.localizedDescription]);
+            [removed addObject:name];
         }
     }
-    TraceLog(@"调用 ELBridge prepareBundles version=0x%x", targetVersion);
-    NSMutableDictionary *details = nil;
-    try {
-        details = [[ELBridge prepareBundles:app version:targetVersion] mutableCopy];
-    } catch (const std::exception &e) {
-        fail([NSString stringWithFormat:@"prepareBundles 异常: %s", e.what()]);
-    } catch (...) {
-        fail(@"prepareBundles 发生未知底层异常");
-    }
-    if (!details) details = [NSMutableDictionary dictionary];
-    TraceLog(@"prepareBundles 返回 error=%@", details[@"error"] ?: @"none");
-    if (details[@"error"]) fail(details[@"error"]);
-    for (NSString *r in details[@"removed"] ?: @[]) [removedOut addObject:r];
 
-    TraceLog(@"清理签名与描述文件缓存");
+    NSDictionary *detailsRaw = [ELBridge prepareBundles:app version:targetVersion];
+    if (detailsRaw[@"error"]) fail(detailsRaw[@"error"]);
+    NSMutableDictionary *details = [detailsRaw mutableCopy] ?: [NSMutableDictionary dictionary];
+    for (id r in details[@"removed"] ?: @[]) {
+        if ([r isKindOfClass:[NSString class]]) [removed addObject:r];
+    }
+
+    // Remove stale signatures & provisioning profiles across nested bundles (identical to nildeveloper IPAJob).
+    NSString *absRoot = app;
+    NSArray<NSString *> *subpaths = [fm subpathsOfDirectoryAtPath:app error:nil];
     NSMutableArray<NSString *> *stale = [NSMutableArray array];
-    NSArray<NSString *> *subs = [fm subpathsOfDirectoryAtPath:app error:nil] ?: @[];
-    for (NSString *sub in subs) {
-        NSString *leaf = sub.lastPathComponent;
-        if ([leaf isEqualToString:@"_CodeSignature"] || [leaf isEqualToString:@"embedded.mobileprovision"] ||
-            [leaf isEqualToString:@"SC_Info"] || ([leaf hasPrefix:@"."] && [ELBridge isRootHideMetadata:leaf]))
-            [stale addObject:sub];
+    for (NSString *rel in subpaths) {
+        NSString *name = [rel lastPathComponent];
+        if (!name.length) continue;
+        BOOL hit = ([name isEqualToString:@"_CodeSignature"] || [name isEqualToString:@"embedded.mobileprovision"] ||
+                    [name isEqualToString:@"SC_Info"] || ([name hasPrefix:@"."] && [ELBridge isRootHideMetadata:name]));
+        if (hit) [stale addObject:[absRoot stringByAppendingPathComponent:rel]];
     }
-    NSArray<NSString *> *sortedStale = [stale sortedArrayUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
-        return a.length > b.length ? NSOrderedAscending : (a.length < b.length ? NSOrderedDescending : [a compare:b]);
+    [stale sortUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
+        if (a.length > b.length) return NSOrderedAscending;
+        if (a.length < b.length) return NSOrderedDescending;
+        return [a compare:b];
     }];
-    for (NSString *rel in sortedStale) {
-        if (![fm removeItemAtPath:[app stringByAppendingPathComponent:rel] error:nil])
-            fail([NSString stringWithFormat:@"无法清理 %@ 的签名缓存", rel]);
+    NSMutableArray<NSString *> *removedRel = [NSMutableArray array];
+    for (NSString *full in stale) {
+        NSError *err = nil;
+        if ([fm fileExistsAtPath:full]) {
+            if (![fm removeItemAtPath:full error:&err]) fail([NSString stringWithFormat:@"无法移除旧签名/元数据 %@: %@", full.lastPathComponent, err.localizedDescription]);
+            NSString *rel = [full substringFromIndex:absRoot.length + 1];
+            [removedRel addObject:rel];
+        }
     }
-    details[@"bundle_id"] = bid;
-    details[@"removed"] = [removedOut.allObjects sortedArrayUsingSelector:@selector(compare:)];
-    details[@"stale_metadata_removed"] = sortedStale;
+
     if (exeOut) *exeOut = exe;
-    TraceLog(@"prepareApp 完成");
+    details[@"bundle_id"] = bid;
+    NSString *key = [ELBridge componentKey:targetVersion];
+    if ([key isEqualToString:@"15"]) {
+        details[@"localized_files_added"] = @(expandTablesInApp(app));
+    }
+    details[@"removed"] = removed;
+    details[@"stale_metadata_removed"] = removedRel;
+    TraceLog(@"prepareApp（16巨魔版底座预处理）完成：removed=%lu stale=%lu localized=%@", (unsigned long)removed.count, (unsigned long)removedRel.count, details[@"localized_files_added"]);
     return details;
 }
 } // namespace
@@ -281,46 +216,31 @@ NSMutableDictionary *prepareApp(NSString *app, uint32_t targetVersion, NSString 
         NSString *exportDir = [[resultsRoot() URLByAppendingPathComponent:NSUUID.UUID.UUIDString] path];
         __block BOOL completed = NO;
         TraceBeginRun();
-        TraceLog(@"runWithInput 进入，inputPath=%@", inputPath);
+        TraceLog(@"runWithInput 进入（v0.5.1 16巨魔版底座 + 0.6.12官方组件 + 0.3.11已验证补丁/签名权限 + 精简基础环境），inputPath=%@", inputPath);
 
         @try {
             NSError *err = nil;
             [fm createDirectoryAtPath:work withIntermediateDirectories:YES attributes:nil error:&err];
             checkOk(!err, err, @"无法创建处理目录");
 
-            NSString *jsonPath = [[NSBundle mainBundle] pathForResource:@"Components" ofType:@"json"];
-            NSString *xzPath = [[NSBundle mainBundle] pathForResource:@"Components" ofType:@"xz"];
-            TraceLog(@"jsonPath=%@ xzPath=%@", jsonPath, xzPath);
-            if (!jsonPath || !xzPath) fail(@"应用缺少内置兼容组件文件");
-            NSDictionary *manifest = [NSJSONSerialization JSONObjectWithData:[NSData dataWithContentsOfFile:jsonPath] options:0 error:&err];
-            if (!manifest) fail(@"兼容组件清单损坏");
-            NSString *expectedHash = manifest[@"components_hash"];
-            uint64_t archiveSize = [manifest[@"archive_size"] unsignedLongLongValue];
-            NSArray<NSString *> *componentKeys = manifest[@"component_keys"];
-            TraceLog(@"manifest package_version=%@ archiveSize=%llu", manifest[@"package_version"], (unsigned long long)archiveSize);
-            if (archiveSize == 0 || archiveSize > (512ULL << 20)) fail([NSString stringWithFormat:@"兼容组件清单大小无效: %llu", (unsigned long long)archiveSize]);
-
             progress(@"检查本机系统与符号表", 0.02);
-            TraceLog(@"开始 inspectDevice (后台线程)");
             NSDictionary *deviceProbe = [ELBridge inspectDevice];
-            TraceLog(@"inspectDevice 完成 available=%@", deviceProbe[@"available"]);
             if (![deviceProbe[@"available"] boolValue]) fail(deviceProbe[@"reason"] ?: @"无法读取本机系统符号");
             NSString *version = deviceProbe[@"target"];
             NSString *device = deviceProbe[@"machine"];
             NSString *build = deviceProbe[@"build"];
             uint32_t packed = [ELBridge versionNumber:version];
-            TraceLog(@"target version=%@ packed=0x%x", version, packed);
             if (!packed || ![version containsString:@"."]) fail([NSString stringWithFormat:@"无法识别系统版本 %@", version]);
             NSString *key = [ELBridge componentKey:packed];
-            if (!key || ![componentKeys containsObject:key])
-                fail([NSString stringWithFormat:@"独立 IPA 导出不支持 iOS %@（支持 15.x、16.x 与 17.0～17.3.x）", version]);
+            if (!key || !([key isEqualToString:@"15"] || [key isEqualToString:@"16"] || [key isEqualToString:@"17"]))
+                fail([NSString stringWithFormat:@"不支持当前系统版本 %@", version]);
 
-            progress([NSString stringWithFormat:@"准备官方兼容组件（组件 %@）", key], 0.05);
+            progress([NSString stringWithFormat:@"准备官方 0.6.12 兼容组件（组件 %@）", key], 0.05);
             NSDictionary *compInfo = EUResolveComponentAssets(key, ^(NSString *step, double frac) {
                 progress(step, frac);
             });
             NSString *assets = compInfo[@"assets"];
-            NSString *usedCompVersion = compInfo[@"version"] ?: @"unknown";
+            NSString *usedCompVersion = compInfo[@"version"] ?: @"0.6.12";
             NSString *usedCompSource = compInfo[@"source"] ?: @"内置官方组件";
             struct stat st{};
             if (!assets.length || stat(assets.UTF8String, &st) != 0 || !S_ISDIR(st.st_mode)) fail(@"兼容组件目录不可用");
@@ -328,9 +248,7 @@ NSMutableDictionary *prepareApp(NSString *app, uint32_t targetVersion, NSString 
 
             progress(@"复制所选 IPA", 0.12);
             NSString *inputCopy = [work stringByAppendingPathComponent:@"input.ipa"];
-            TraceLog(@"开始复制输入 IPA 到临时目录");
             if (![fm copyItemAtPath:inputPath toPath:inputCopy error:&err]) fail(err.localizedDescription ?: @"无法复制输入 IPA（请确认文件已下载到本机）");
-            TraceLog(@"输入 IPA 复制完成，计算 SHA256");
             NSString *inputHash = doSha256(inputCopy.UTF8String);
 
             progress(@"解压并检查应用目录", 0.18);
@@ -341,24 +259,18 @@ NSMutableDictionary *prepareApp(NSString *app, uint32_t targetVersion, NSString 
             NSArray<NSString *> *payloadItems = [fm contentsOfDirectoryAtPath:payloadDir error:&err];
             NSMutableArray<NSString *> *apps = [NSMutableArray array];
             for (NSString *name in payloadItems) if ([name.pathExtension isEqualToString:@"app"]) [apps addObject:name];
-            TraceLog(@"Payload 中 .app 数量=%lu", (unsigned long)apps.count);
             if (apps.count != 1) fail(@"需要且仅允许一个 Payload/*.app 应用");
 
             NSString *appDir = [payloadDir stringByAppendingPathComponent:apps[0]];
-            progress(@"检查并调整应用最低系统版本", 0.22);
-            NSDictionary<NSString *, NSData *> *origEntMap = collectOriginalEntitlementsWithMobileProvision(appDir);
-            TraceLog(@"prepareApp 前已收集/补齐原始 entitlements 文件数=%lu", (unsigned long)origEntMap.count);
-            {
-                NSDictionary *pi = [NSDictionary dictionaryWithContentsOfFile:[appDir stringByAppendingPathComponent:@"Info.plist"]];
-                NSString *mn = pi[@"CFBundleExecutable"];
-                NSData *me = origEntMap[mn];
-                NSDictionary *md = me ? [NSPropertyListSerialization propertyListWithData:me options:0 format:nil error:nil] : nil;
-                TraceLog(@"主程序 entitlements 应用标识 application-identifier=%@ team=%@", md[@"application-identifier"] ?: @"nil", md[@"com.apple.developer.team-identifier"] ?: @"nil");
-            }
+            progress(@"应用预处理（扩展裁剪 / 最低系统版本 / 多语言展开）", 0.20);
             NSMutableSet<NSString *> *removed = [NSMutableSet set];
             NSString *executable = nil;
+            // CRITICAL: collect original entitlements (Mach-O + embedded.mobileprovision) BEFORE prepareApp deletes mobileprovision.
+            NSDictionary<NSString *, NSData *> *origEntMap = collectOriginalEntitlementsWithMobileProvision(appDir);
+            TraceLog(@"prepareApp 前已合并收集原始 entitlements（含 mobileprovision）：%lu 个文件", (unsigned long)origEntMap.count);
+            [ELBridge setOriginalEntitlements:origEntMap];
+
             NSMutableDictionary *appDetails = prepareApp(appDir, packed, &executable, removed);
-            appDetails[@"removed"] = removed.allObjects;
 
             [fm createDirectoryAtPath:exportDir withIntermediateDirectories:YES attributes:nil error:&err];
             checkOk(!err, err, @"无法创建导出目录");
@@ -367,62 +279,37 @@ NSMutableDictionary *prepareApp(NSString *app, uint32_t targetVersion, NSString 
             NSString *ipaOut = [exportDir stringByAppendingPathComponent:[stem stringByAppendingString:@".ipa"]];
             NSString *reportOut = [exportDir stringByAppendingPathComponent:[stem stringByAppendingString:@".report.json"]];
 
-            TraceLog(@"重签前 entitlements 映射文件数=%lu", (unsigned long)origEntMap.count);
-            TraceLog(@"准备调用 ELBridge processApp，开始重写 Mach-O 与嵌入兼容库");
+            TraceLog(@"调用 ELBridge processApp（16巨魔版 Reference 静态路由 + 官方 EA15 自激活）");
             __block double lastFrac = 0;
             __block int lastLoggedPct = -1;
             NSDictionary *details = nil;
             try {
-            details = [ELBridge processApp:appDir
-                                              executable:executable
-                                                  assets:assets
-                                                 version:packed
-                                                  output:ipaOut
-                                                progress:^(NSString *step, double fraction) {
-                                                    int pct = (int)(fraction * 100);
-                                                    if (pct != lastLoggedPct) {
-                                                        lastLoggedPct = pct;
-                                                        TraceLog(@"[processApp] %d%% %@", pct, step);
-                                                    }
-                                                    double mapped = 0.23 + fraction * 0.62;
-                                                    if (mapped >= lastFrac || mapped >= 0.85) {
-                                                        lastFrac = mapped;
-                                                        progress(step, mapped);
-                                                    }
-                                                }];
+                details = [ELBridge processApp:appDir
+                                    executable:executable
+                                        assets:assets
+                                       version:packed
+                                        output:ipaOut
+                                      progress:^(NSString *step, double fraction) {
+                                          int pct = (int)(fraction * 100);
+                                          if (pct != lastLoggedPct) {
+                                              lastLoggedPct = pct;
+                                              TraceLog(@"[processApp] %d%% %@", pct, step);
+                                          }
+                                          double mapped = 0.23 + fraction * 0.64;
+                                          if (mapped >= lastFrac || mapped >= 0.87) {
+                                              lastFrac = mapped;
+                                              progress(step, mapped);
+                                          }
+                                      }];
             } catch (const std::exception &e) {
                 fail([NSString stringWithFormat:@"processApp 异常: %s", e.what()]);
             } catch (...) {
                 fail(@"processApp 发生未知底层异常");
             }
-            TraceLog(@"processApp 返回，error=%@", details[@"error"] ?: @"none");
             if (details[@"error"]) fail(details[@"error"]);
 
-            progress(@"嵌入正式兼容修复（非诊断插件）", 0.86);
-            NSString *fixNote = embedOfficialSideLoadFix(appDir, executable);
-            NSMutableDictionary *detailsMut = [details mutableCopy];
-            detailsMut[@"diag_monitor"] = @"未嵌入任何抓日志诊断插件";
-            detailsMut[@"side_load_fix"] = fixNote;
-            details = detailsMut;
-
-            progress(@"重建代码签名并重新打包", 0.87);
-            NSString *signSummary = nil;
-            BOOL signOK = SignFixMachOFilesInDirectory(appDir, origEntMap, &signSummary);
-            TraceLog(@"%@", signSummary ?: @"签名重建完成");
-            if (!signOK) fail(signSummary ?: @"部分二进制签名重建失败");
-            {
-                NSString *repacked = [exportDir stringByAppendingPathComponent:@"repacked.ipa"];
-                try {
-                    encore_write_ipa(appDir.fileSystemRepresentation, repacked.UTF8String);
-                } catch (const std::exception &e) {
-                    fail([NSString stringWithFormat:@"重打包 IPA 失败: %s", e.what()]);
-                }
-                [fm removeItemAtPath:ipaOut error:nil];
-                if (![fm moveItemAtPath:repacked toPath:ipaOut error:nil]) fail(@"替换最终 IPA 失败");
-            }
-            progress(@"核对输出文件与 CRC", 0.90);
+            progress(@"校验导出产物（上游 codepages.h 逐页自验）", 0.90);
             doVerifyIpa(ipaOut.UTF8String, appDir.UTF8String);
-            TraceLog(@"计算输出 IPA SHA256");
             NSString *outHash = doSha256(ipaOut.UTF8String);
 
             NSMutableDictionary *report = [details mutableCopy];
@@ -434,13 +321,13 @@ NSMutableDictionary *prepareApp(NSString *app, uint32_t targetVersion, NSString 
             report[@"device"] = device;
             report[@"package_version"] = usedCompVersion;
             report[@"component_source"] = usedCompSource;
-            report[@"tool_version"] = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"0.2.1";
+            report[@"tool_version"] = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"0.5.7";
+            report[@"tool_build"] = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleVersion"] ?: @"57";
             report[@"reference"] = @"device";
             report[@"probe"] = deviceProbe;
             report[@"application"] = appDetails;
-            report[@"signing"] = @"requires_resigning";
-            report[@"verification"] = @"file list and CRC, no launch or signature validation";
-            TraceLog(@"写入 JSON 报告");
+            report[@"pipeline"] = @"nildeveloper v0.1.3 offline Reference rewrite + 0.3.11 verified patches (Ma exclusion, /usr/lib/swift missing redirect, bundledLibraries) + upstream 0.6.12 EA15 auto-init + Keychain/AppGroup/firstFrame BaseEnv";
+            report[@"verification"] = @"Every Mach-O signed by 0.3.11 SignFix (original entitlements + mobileprovision merged, missing system libs weakened, ldid v0x20400 layout); IPA list, sizes and CRC checked";
             NSData *json = [NSJSONSerialization dataWithJSONObject:report options:NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys error:&err];
             NSString *tmpReport = [reportOut stringByAppendingPathExtension:@"tmp"];
             if (!json || ![json writeToFile:tmpReport atomically:YES]) fail(@"无法写入检查报告");
@@ -449,9 +336,11 @@ NSMutableDictionary *prepareApp(NSString *app, uint32_t targetVersion, NSString 
             completed = YES;
             progress(@"导出完成", 1.0);
             TraceEndRun(YES);
-            TraceLog(@"runWithInput 成功结束");
-            NSString *sumText = [NSString stringWithFormat:@"%@\n【模式】%@", details[@"summary"] ?: @"已生成 IPA 和检查报告", fixNote];
-            return @{@"ipa":ipaOut, @"report":reportOut, @"summary":sumText, @"diag_monitor":details[@"diag_monitor"] ?: @"未嵌入诊断插件", @"side_load_fix":fixNote};
+            NSString *baseSummary = [details[@"summary"] isKindOfClass:[NSString class]] ? details[@"summary"] : @"已生成可安装 IPA 和检查报告";
+            NSString *sumText = baseSummary;
+            return @{@"ipa":ipaOut, @"report":reportOut, @"summary":sumText,
+                     @"diag_monitor":@"仅钥匙串/AppGroup/官方首屏唤醒（无UI/hitTest/导航栏/SVG/Graph/版本伪装）",
+                     @"side_load_fix":details[@"base_env"] ?: @"基础环境（钥匙串/AppGroup/官方首屏唤醒）"};
         } @catch (NSException *ex) {
             TraceLog(@"捕获 NSException: %@ - %@", ex.name, ex.reason);
             TraceEndRun(NO);
@@ -459,7 +348,6 @@ NSMutableDictionary *prepareApp(NSString *app, uint32_t targetVersion, NSString 
         } @finally {
             [fm removeItemAtPath:work error:nil];
             if (!completed) [fm removeItemAtPath:exportDir error:nil];
-            TraceLog(@"清理临时目录结束 completed=%d", completed);
         }
         return @{@"errorMessage":@"处理未正常结束"};
     }

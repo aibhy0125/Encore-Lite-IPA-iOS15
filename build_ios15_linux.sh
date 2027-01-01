@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Linux cross-build wrapper for Encore-Lite-IPA-iOS15 (outputs dist/*.tipa and SHA-256).
+# Linux cross-build wrapper for Encore-Lite-IPA-iOS15 (outputs dist/*.tipa and .sha256).
 # Required environment: IOS_SDK (path to iPhoneOS SDK)
 # Optional: LLVM_TOOLCHAIN, LDID
 set -euo pipefail

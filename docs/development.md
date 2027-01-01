@@ -1,5 +1,3 @@
-> 说明：本文是上游 `nildeveloper/Encore-Lite-IPA` 0.1.2 的开发文档（对应其 iOS 16/17 SwiftUI 构建流程），保留作历史与架构参考。当前 iOS 15 / TrollStore 独立构建请优先看根目录 `README.md`、`build_ios15_tipa.py` 和 `Tools/prepare_assets.py`。
-
 # 开发与验证
 
 ## 首次构建

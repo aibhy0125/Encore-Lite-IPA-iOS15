@@ -144,13 +144,13 @@ Bytes embedPaths(Bytes image, const std::string &relative, std::set<std::string>
     for (const auto &path : system.libraries) paths[path] = "@loader_path/" + up + "Frameworks/e/" + filename(path);
     const bool program = encore_is_executable(image);
     const auto room = std::min<uint64_t>(encore_header_room(image), program ? 16384 : UINT64_MAX);
-    if (encore_header_size(image, paths) > room) {
-        const bool rpath = encore_has_rpath(image, "@loader_path/" + up + "Frameworks") ||
-            (program && encore_has_rpath(image, "@executable_path/" + up + "Frameworks"));
-        for (const auto &path : system.libraries)
-            paths[path] = (rpath ? std::string("@rpath/e/") : "@loader_path/" + up + "Frameworks/e/") + filename(path);
-        const uint64_t size = encore_header_size(image, paths);
-        if (program && size > 16384) image = encore_shorten_header(std::move(image), size - 16384);
+    if (encore_header_size(image, paths) > room &&
+        (encore_has_rpath(image, "@loader_path/" + up + "Frameworks") ||
+         (program && encore_has_rpath(image, "@executable_path/" + up + "Frameworks"))))
+        for (const auto &path : system.libraries) paths[path] = "@rpath/e/" + filename(path);
+    if (program) {
+        const auto size = encore_header_size(image, paths);
+        if (size > 16384) image = encore_shorten_header(std::move(image), size - 16384);
     }
     return encore_move_libraries(std::move(image), paths, used);
 }

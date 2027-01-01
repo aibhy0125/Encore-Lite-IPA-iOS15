@@ -4,6 +4,7 @@ NS_ASSUME_NONNULL_BEGIN
 
 /// File processing only. No installation, execution or signing of the selected app.
 @interface ELBridge : NSObject
++ (void)setOriginalEntitlements:(NSDictionary<NSString *, NSData *> *)map;
 + (NSDictionary<NSString *, id> *)inspectDevice NS_SWIFT_NAME(inspectDevice());
 + (BOOL)isRootHideMetadata:(NSString *)name NS_SWIFT_NAME(isRootHideMetadata(_:));
 + (NSDictionary<NSString *, id> *)prepareBundles:(NSString *)app version:(uint32_t)version

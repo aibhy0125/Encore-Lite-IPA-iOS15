@@ -6,6 +6,11 @@
 #include "Bundle.h"
 #include "Core/ipa.h"
 #include "Core/metallib.h"
+#include "Core/rewrite.h"
+#include "Image.h"
+#import "../ObjC/SignFix.h"
+
+static NSDictionary<NSString *, NSData *> *g_originalEntitlementsMap = nil;
 #include <stdexcept>
 
 namespace {
@@ -42,6 +47,181 @@ static void metal(NSString *path, int major, NSMutableArray *items) {
     [items addObject:@{@"file":path.lastPathComponent, @"converted":@(result.converted), @"failed":@(result.failed)}];
 }
 
+
+// Add a single LC_LOAD_DYLIB to the main executable after Encore rewriting finishes.
+// Never weakens existing libraries, never merges provisioning profiles, and shrinks only
+// non-essential header commands (LC_SOURCE_VERSION / LC_DATA_IN_CODE / empty LC_ENCRYPTION_INFO)
+// via Encore's own encore_shorten_header when extra header room is needed.
+Bytes addBaseEnvLoadCommand(Bytes data, const std::string &path) {
+    if (!encore_is_macho(data)) throw std::runtime_error("主程序不是 arm64 Mach-O");
+    uint32_t count = 0, all = 0;
+    memcpy(&count, data.data() + 16, 4);
+    memcpy(&all, data.data() + 20, 4);
+    bool found = false;
+    uint64_t off = 32, end = 32ULL + all;
+    if (end > data.size()) throw std::runtime_error("主程序 load commands 越界");
+    for (uint32_t i = 0; i < count && off + 8 <= end; i++) {
+        uint32_t cmd = 0, csz = 0;
+        memcpy(&cmd, data.data() + off, 4);
+        memcpy(&csz, data.data() + off + 4, 4);
+        if (csz < 8 || off + csz > data.size()) throw std::runtime_error("主程序 load command 损坏");
+        if ((cmd == 0xC || cmd == 0x80000018 || cmd == 0x8000001C) && csz >= 24) {
+            uint32_t noff = 0;
+            memcpy(&noff, data.data() + off + 8, 4);
+            if (noff >= 24 && noff < csz && memchr(data.data() + off + noff, 0, csz - noff)) {
+                const char *s = (const char *)data.data() + off + noff;
+                if (path == s) found = true;
+            }
+        }
+        off += csz;
+    }
+    if (found) return data;
+
+    const uint32_t cmdSize = (uint32_t)((24 + path.size() + 1 + 7) & ~7ULL);
+    uint64_t room = encore_header_room(data);
+    uint64_t curEnd = 32ULL + all;
+    if (curEnd + cmdSize > room) {
+        uint64_t need = (curEnd + cmdSize > room) ? (curEnd + cmdSize - room + 64) : 0;
+        data = encore_shorten_header(std::move(data), need);
+        memcpy(&all, data.data() + 20, 4);
+        room = encore_header_room(data);
+        curEnd = 32ULL + all;
+    }
+    if (curEnd + cmdSize > room || curEnd + cmdSize > data.size())
+        throw std::runtime_error("主程序头部空间不足，无法加入基础环境支持库");
+
+    Bytes lc(cmdSize, 0);
+    uint32_t c = 0xC; memcpy(lc.data(), &c, 4);
+    c = cmdSize; memcpy(lc.data() + 4, &c, 4);
+    c = 24; memcpy(lc.data() + 8, &c, 4);
+    c = 0x10000; memcpy(lc.data() + 16, &c, 4);
+    c = 0x10000; memcpy(lc.data() + 20, &c, 4);
+    memcpy(lc.data() + 24, path.data(), path.size());
+    memcpy(data.data() + curEnd, lc.data(), cmdSize);
+    count += 1;
+    all += cmdSize;
+    memcpy(data.data() + 16, &count, 4);
+    memcpy(data.data() + 20, &all, 4);
+    return data;
+}
+
+
+// Set LC_MAIN.stacksize on the main executable (entry_point_command.stacksize at command offset +16).
+// XNU mach_loader.c load_main() honors a non-zero stacksize for the main thread's initial stack.
+// iOS defaults main thread stack to ~1 MB, which overflows on deep recursive SwiftUI PropertyList.Element.deinit
+// (upstream PR #308 documents the same failure). We only increase stacksize, never touch entryoff (+8).
+Bytes setMainStackSize(Bytes data, uint64_t stackSize) {
+    if (!encore_is_macho(data) || !encore_is_executable(data)) return data;
+    uint32_t ncmds = 0, sizeofcmds = 0;
+    memcpy(&ncmds, data.data() + 16, 4);
+    memcpy(&sizeofcmds, data.data() + 20, 4);
+    if (32ULL + sizeofcmds > data.size()) throw std::runtime_error("LC_MAIN stacksize: sizeofcmds 越界");
+    uint64_t off = 32, end = 32ULL + sizeofcmds;
+    for (uint32_t i = 0; i < ncmds && off + 8 <= end; i++) {
+        uint32_t cmd = 0, csz = 0;
+        memcpy(&cmd, data.data() + off, 4);
+        memcpy(&csz, data.data() + off + 4, 4);
+        if (csz < 8 || off + csz > data.size()) throw std::runtime_error("LC_MAIN stacksize: load command 损坏");
+        if (cmd == 0x80000028 && csz >= 24) {  // LC_MAIN
+            uint64_t cur = 0;
+            memcpy(&cur, data.data() + off + 16, 8);
+            if (cur < stackSize) {
+                memcpy(data.data() + off + 16, &stackSize, 8);
+            }
+        }
+        off += csz;
+    }
+    return data;
+}
+
+
+NSDictionary *extractEntitlementsFromMachO(const Bytes &d) {
+    if (d.size() < 32) return nil;
+    uint32_t ncmds = 0, sizeofcmds = 0;
+    memcpy(&ncmds, d.data() + 16, 4);
+    memcpy(&sizeofcmds, d.data() + 20, 4);
+    if (32ULL + sizeofcmds > d.size() || ncmds > 8192) return nil;
+    uint64_t off = 32, end = 32ULL + sizeofcmds;
+    for (uint32_t i = 0; i < ncmds && off + 16 <= end; i++) {
+        uint32_t cmd = 0, csz = 0;
+        memcpy(&cmd, d.data() + off, 4);
+        memcpy(&csz, d.data() + off + 4, 4);
+        if (csz < 8 || off + csz > d.size()) break;
+        if (cmd == 0x1D && csz >= 16) {
+            uint32_t doff = 0, dsz = 0;
+            memcpy(&doff, d.data() + off + 8, 4);
+            memcpy(&dsz, d.data() + off + 12, 4);
+            if (!doff || (uint64_t)doff + dsz > d.size() || dsz < 12) return nil;
+            const uint8_t *sb = d.data() + doff;
+            auto be32 = [](const uint8_t *p) -> uint32_t { return __builtin_bswap32(*(const uint32_t *)p); };
+            if (be32(sb) != 0xFADE0CC0) return nil;
+            uint32_t cnt = be32(sb + 8);
+            if (cnt > 64 || 12ULL + cnt * 8ULL > dsz) return nil;
+            for (uint32_t j = 0; j < cnt; j++) {
+                uint32_t type = be32(sb + 12 + j * 8);
+                uint32_t boff = be32(sb + 16 + j * 8);
+                if (type == 5 && boff + 8 <= dsz) {
+                    uint32_t blen = be32(sb + boff + 4);
+                    if (be32(sb + boff) == 0xFADE7171 && blen >= 8 && (uint64_t)boff + blen <= dsz) {
+                        NSData *xml = [NSData dataWithBytes:sb + boff + 8 length:blen - 8];
+                        id pl = [NSPropertyListSerialization propertyListWithData:xml options:0 format:nil error:nil];
+                        if ([pl isKindOfClass:[NSDictionary class]]) return pl;
+                    }
+                }
+            }
+            return nil;
+        }
+        off += csz;
+    }
+    return nil;
+}
+
+
+// Embed ONLY the minimal base-environment support dylib (Keychain -34018 + AppGroup + first-frame encoreWindowChange)
+// and sign via 0.3.11-verified SignFix with original entitlements and missing-library weakening.
+void embedBaseEnvAndSign(NSString *app, NSString *executable, NSMutableDictionary *outInfo) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *tpl = [[NSBundle mainBundle] pathForResource:@"libEncoreBaseEnv" ofType:@"dylib"];
+    if (!tpl.length || ![fm fileExistsAtPath:tpl])
+        tpl = [[NSBundle mainBundle] pathForResource:@"libEncoreBaseEnv" ofType:@"dylib" inDirectory:@"Frameworks"];
+    if (!tpl.length || ![fm fileExistsAtPath:tpl])
+        throw std::runtime_error("工具包缺少内置基础环境支持库 libEncoreBaseEnv.dylib");
+
+    NSString *fwDir = [app stringByAppendingPathComponent:@"Frameworks"];
+    [fm createDirectoryAtPath:fwDir withIntermediateDirectories:YES attributes:nil error:nil];
+    NSString *dstLib = [fwDir stringByAppendingPathComponent:@"libEncoreBaseEnv.dylib"];
+    if ([fm fileExistsAtPath:dstLib]) [fm removeItemAtPath:dstLib error:nil];
+    if (![fm copyItemAtPath:tpl toPath:dstLib error:nil])
+        throw std::runtime_error("复制基础环境支持库失败");
+    chmod(dstLib.fileSystemRepresentation, 0755);
+
+    // Add LC_LOAD_DYLIB to main executable BEFORE code signing.
+    NSString *mainPath = [app stringByAppendingPathComponent:executable];
+    {
+        ipa::Image mainImage(mainPath.fileSystemRepresentation);
+        if (!encore_is_executable(mainImage.data)) throw std::runtime_error("主程序不是可执行 Mach-O");
+        mainImage.data = addBaseEnvLoadCommand(std::move(mainImage.data), "@executable_path/Frameworks/libEncoreBaseEnv.dylib");
+        mainImage.data = setMainStackSize(std::move(mainImage.data), 32ULL * 1024ULL * 1024ULL);
+        mainImage.save(mainPath.fileSystemRepresentation);
+    }
+
+    // Sign every arm64 Mach-O using the exact 0.3.11-verified SignFix pipeline:
+    // - weakens genuinely missing system libraries (access + dlopen both fail, shared-cache safe)
+    // - writes original entitlements merged with embedded.mobileprovision (collected before prepareApp)
+    // - updates only __LINKEDIT vmsize(+32)/filesize(+48), NEVER vmaddr(+24)
+    // - hashes complete entitlements blob (0xFADE7171 header included) at special slot 5
+    NSString *signSummary = nil;
+    NSDictionary *entMap = g_originalEntitlementsMap ?: @{};
+    if (!SignFixMachOFilesInDirectory(app, entMap, &signSummary)) {
+        throw std::runtime_error([NSString stringWithFormat:@"统一签名失败: %@", signSummary ?: @"unknown"].UTF8String);
+    }
+    outInfo[@"base_env"] = @"libEncoreBaseEnv.dylib (Keychain -34018 + AppGroup fallback + encoreWindowChange first-frame kick only)";
+    outInfo[@"signing_summary"] = signSummary ?: @"";
+    outInfo[@"entitlements_merged_files"] = @(entMap.count);
+    outInfo[@"main_stack_size_mb"] = @32;
+    outInfo[@"signing"] = @"0.3.11 SignFix: missing system libs weakened, original+mobileprovision entitlements preserved, ldid v0x20400 layout";
+}
+
 void embed(NSString *app, const std::string &assets, std::set<std::string> &used,
            Review &review, ExportSource &source, const RewriteSettings &settings) {
     auto destination = [app stringByAppendingPathComponent:@"Frameworks/e"];
@@ -75,6 +255,9 @@ void embed(NSString *app, const std::string &assets, std::set<std::string> &used
 }
 
 @implementation ELBridge
++ (void)setOriginalEntitlements:(NSDictionary<NSString *, NSData *> *)map {
+    g_originalEntitlementsMap = map;
+}
 + (BOOL)isRootHideMetadata:(NSString *)name { return bundle::isRootHides(name); }
 
 + (NSDictionary<NSString *, id> *)prepareBundles:(NSString *)app version:(uint32_t)version {
@@ -190,8 +373,7 @@ void embed(NSString *app, const std::string &assets, std::set<std::string> &used
                 image.data = encore_rewrite_macho(std::move(image.data), settings, ref.findings, source, widget, stats);
                 review.recordSymbols(rel, stats);
             } else if (settings.preferHostProviders && !encore_is_encrypted(image.data)) {
-                size_t given = encore_give_caches(image.data);
-                if (given) review.gaveCaches[rel] = @(given);
+                encore_give_caches(image.data);
             }
             if (size_t count = encore_name_fields(image.data)) review.swiftFieldsNamed[rel] = @(count);
             image.data = ipa::embedPaths(std::move(image.data), rel.UTF8String, used, system);
@@ -208,10 +390,16 @@ void embed(NSString *app, const std::string &assets, std::set<std::string> &used
         progress(@"嵌入兼容库并检查其依赖", 0.77);
         embed(app, assets.fileSystemRepresentation, used, review, source, settings);
         review.verifyFiles(app);
+        current = @"基础环境与签名";
+        progress(@"嵌入基础环境支持并签名", 0.82);
+        NSMutableDictionary *signInfo = [NSMutableDictionary dictionary];
+        embedBaseEnvAndSign(app, executable, signInfo);
         current = @"IPA";
-        progress(@"打包 IPA", 0.86);
+        progress(@"打包 IPA", 0.88);
         encore_write_ipa(app.fileSystemRepresentation, output.fileSystemRepresentation);
-        return review.json();
+        NSMutableDictionary *result = [review.json() mutableCopy];
+        [result addEntriesFromDictionary:signInfo];
+        return result;
     } catch (const std::exception &error) {
         return @{@"error":[NSString stringWithFormat:@"%@ · %@", current, text(error.what())]};
     } catch (...) {

@@ -1,19 +1,11 @@
-// EncoreSideLoadFix.mm
-// Official compatibility shim embedded by Encore-IPA converter into converted apps.
-// NOT a diagnostic probe: no UI, no overlay, no buttons, no inline code patching.
-// Uses only:
-//   1) Data-section function pointer replacement (GOT / symbol ptr slots via vm_read_overwrite + vm_protect RW).
-//   2) ObjC method_setImplementation swizzling for App Group container fallback.
-//   3) Proven UIKit first-frame window kick (encoreWindowChange + makeKeyWindow), stops as soon as content renders.
-//
-// Keychain -34018 strategy (validated against WAImmortal v2027.1.8 & LiveContainer SecItem.m):
-//   - Always call original function first with untouched parameters.
-//   - Only when it returns errSecMissingEntitlement (-34018):
-//     Retry A: remove kSecAttrAccessGroup (including nested private/public key attrs).
-//     Retry B: also remove kSecAttrSynchronizable / kSecAttrSynchronizableAny.
-//     Retry C: set kSecAttrAccessGroup to a runtime-probed accessible group from this process's entitlements.
-// Never touches swift_demangle / swift_getTypeName, never suspends threads, never modifies executable pages.
-
+// EncoreBaseEnv.mm — Minimal base-environment support (v0.5.1)
+// Derived verbatim (logic unchanged) from the 0.3.11-verified EncoreSideLoadFix.mm, keeping ONLY:
+//   1) Keychain -34018 three-step retry (SecItemAdd/CopyMatching/Update/Delete, SecKeyCreate*/GeneratePair)
+//      via data-section function pointer rebinding (getpagesize() 16KB pages, plain slots only, no PAC writes).
+//   2) App Group container fallback (containerURLForSecurityApplicationGroupIdentifier: -> sandbox dir on nil).
+//   3) Proven official first-frame wakeup: encoreWindowChange() only while content is not rendered (stops permanently once views > 4).
+// Explicitly EXCLUDED (per user decision): Grok AutoNavBar hiding, SVG baking, Graph refresh hooks,
+// hitTest / setState hooks, version spoofing, banner hiding, diagnostic popups, thread suspension, file logging.
 #import <UIKit/UIKit.h>
 #import <Foundation/Foundation.h>
 #import <CoreFoundation/CoreFoundation.h>
@@ -37,50 +29,8 @@
 #pragma mark - Minimal local file log (no UI)
 
 static NSLock *g_logLock = nil;
-static std::string g_logPath;
-static std::atomic<int> g_errLogCount(0);
-static std::atomic<int> g_okLogCount(0);
 static std::atomic<int> g_kcRecoverCount(0);
 static std::atomic<int> g_groupFallbackCount(0);
-
-static NSString *encTimestamp(void) {
-    NSDateFormatter *df = [[NSDateFormatter alloc] init];
-    df.dateFormat = @"HH:mm:ss.SSS";
-    return [df stringFromDate:[NSDate date]];
-}
-
-static void writeLogLine(NSString *line) {
-    if (!line) return;
-    @autoreleasepool {
-        NSLock *lock = g_logLock;
-        if (lock) [lock lock];
-        @try {
-            std::string p = g_logPath;
-            if (p.empty()) {
-                NSString *dir = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/EncoreFix"];
-                [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
-                g_logPath = [dir stringByAppendingPathComponent:@"fix_log.txt"].UTF8String;
-                p = g_logPath;
-            }
-            NSString *entry = [NSString stringWithFormat:@"[%@] %@\n", encTimestamp(), line];
-            int fd = open(p.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
-            if (fd >= 0) {
-                const char *s = entry.UTF8String;
-                if (s) write(fd, s, strlen(s));
-                close(fd);
-            }
-        } @catch (...) {}
-        if (lock) [lock unlock];
-    }
-}
-
-static void writeLogLineLimited(std::atomic<int> &counter, int maxCount, NSString *line) {
-    int cur = counter.load();
-    if (cur >= maxCount) return;
-    if (counter.compare_exchange_strong(cur, cur + 1)) {
-        writeLogLine([line stringByAppendingFormat:@" (log#%d)", cur + 1]);
-    }
-}
 
 #pragma mark - Original Security.framework function pointers
 
@@ -93,22 +43,6 @@ static SecKeyRef (*g_orig_SecKeyCreateWithData)(CFDataRef, CFDictionaryRef, CFEr
 static OSStatus (*g_orig_SecKeyGeneratePair)(CFDictionaryRef, SecKeyRef *, SecKeyRef *) = NULL;
 
 static CFStringRef g_usableAccessGroup = NULL;  // owned (+1 via CFBridgingRetain), never released
-
-static NSString *describeSecDictBrief(CFDictionaryRef dict) {
-    if (!dict) return @"(null dict)";
-    @try {
-        NSDictionary *d = (__bridge NSDictionary *)dict;
-        id svc = d[(__bridge id)kSecAttrService];
-        id acc = d[(__bridge id)kSecAttrAccount];
-        id grp = d[(__bridge id)kSecAttrAccessGroup];
-        NSMutableString *s = [NSMutableString string];
-        if ([svc isKindOfClass:[NSString class]]) [s appendFormat:@"svc=%@ ", svc];
-        if ([acc isKindOfClass:[NSString class]]) [s appendFormat:@"acct=%@ ", acc];
-        if ([grp isKindOfClass:[NSString class]]) [s appendFormat:@"grp=%@", grp];
-        if (s.length == 0) [s appendFormat:@"keys=%lu", (unsigned long)d.count];
-        return s;
-    } @catch (...) { return @"(unprintable dict)"; }
-}
 
 // Copy dictionary, optionally removing accessGroup / replacing accessGroup / removing synchronizable.
 // Handles nested kSecPrivateKeyAttrs and kSecPublicKeyAttrs dictionaries.
@@ -178,7 +112,6 @@ static OSStatus hook_SecItemAdd(CFDictionaryRef attributes, CFTypeRef *result) {
     OSStatus st = fn(attributes, result);
     if (st != errSecMissingEntitlement || !attributes) return st;
 
-    writeLogLineLimited(g_errLogCount, 30, [NSString stringWithFormat:@"SecItemAdd -34018: %@", describeSecDictBrief(attributes)]);
 
     BOOL mod = NO;
     CFDictionaryRef s1 = copySanitizedSecDict(attributes, NO, YES, NULL, &mod);
@@ -193,7 +126,6 @@ static OSStatus hook_SecItemAdd(CFDictionaryRef attributes, CFTypeRef *result) {
     }
     if (st != errSecMissingEntitlement) {
         g_kcRecoverCount.fetch_add(1);
-        writeLogLineLimited(g_okLogCount, 30, [NSString stringWithFormat:@"SecItemAdd recovered via fallback -> st=%d", (int)st]);
     }
     return st;
 }
@@ -203,7 +135,6 @@ static OSStatus hook_SecItemCopyMatching(CFDictionaryRef query, CFTypeRef *resul
     OSStatus st = fn(query, result);
     if (st != errSecMissingEntitlement || !query) return st;
 
-    writeLogLineLimited(g_errLogCount, 30, [NSString stringWithFormat:@"SecItemCopyMatching -34018: %@", describeSecDictBrief(query)]);
 
     BOOL mod = NO;
     CFDictionaryRef s1 = copySanitizedSecDict(query, NO, YES, NULL, &mod);
@@ -218,7 +149,6 @@ static OSStatus hook_SecItemCopyMatching(CFDictionaryRef query, CFTypeRef *resul
     }
     if (st != errSecMissingEntitlement) {
         g_kcRecoverCount.fetch_add(1);
-        writeLogLineLimited(g_okLogCount, 30, [NSString stringWithFormat:@"SecItemCopyMatching recovered via fallback -> st=%d (errSecItemNotFound=-25300 is normal)", (int)st]);
     }
     return st;
 }
@@ -228,7 +158,6 @@ static OSStatus hook_SecItemUpdate(CFDictionaryRef query, CFDictionaryRef attrib
     OSStatus st = fn(query, attributesToUpdate);
     if (st != errSecMissingEntitlement) return st;
 
-    writeLogLineLimited(g_errLogCount, 30, [NSString stringWithFormat:@"SecItemUpdate -34018: %@", describeSecDictBrief(query)]);
 
     BOOL qm = NO, am = NO;
     CFDictionaryRef q1 = copySanitizedSecDict(query, NO, YES, NULL, &qm);
@@ -255,7 +184,6 @@ static OSStatus hook_SecItemUpdate(CFDictionaryRef query, CFDictionaryRef attrib
     }
     if (st != errSecMissingEntitlement) {
         g_kcRecoverCount.fetch_add(1);
-        writeLogLineLimited(g_okLogCount, 30, [NSString stringWithFormat:@"SecItemUpdate recovered via fallback -> st=%d", (int)st]);
     }
     return st;
 }
@@ -265,7 +193,6 @@ static OSStatus hook_SecItemDelete(CFDictionaryRef query) {
     OSStatus st = fn(query);
     if (st != errSecMissingEntitlement || !query) return st;
 
-    writeLogLineLimited(g_errLogCount, 30, [NSString stringWithFormat:@"SecItemDelete -34018: %@", describeSecDictBrief(query)]);
 
     BOOL mod = NO;
     CFDictionaryRef s1 = copySanitizedSecDict(query, NO, YES, NULL, &mod);
@@ -280,7 +207,6 @@ static OSStatus hook_SecItemDelete(CFDictionaryRef query) {
     }
     if (st != errSecMissingEntitlement) {
         g_kcRecoverCount.fetch_add(1);
-        writeLogLineLimited(g_okLogCount, 30, [NSString stringWithFormat:@"SecItemDelete recovered via fallback -> st=%d", (int)st]);
     }
     return st;
 }
@@ -301,7 +227,6 @@ static SecKeyRef runSecKeyCreateAttempts(
         return key;
     }
 
-    writeLogLineLimited(g_errLogCount, 30, [NSString stringWithFormat:@"%@ -34018: %@", [NSString stringWithUTF8String:label], describeSecDictBrief(parameters)]);
 
     BOOL mod = NO;
     CFDictionaryRef s1 = copySanitizedSecDict(parameters, NO, YES, NULL, &mod);
@@ -328,7 +253,6 @@ static SecKeyRef runSecKeyCreateAttempts(
     }
     if (key) {
         g_kcRecoverCount.fetch_add(1);
-        writeLogLine([NSString stringWithFormat:@"%@ recovered via fallback", [NSString stringWithUTF8String:label]]);
     }
     if (outError) *outError = localErr; else if (localErr) CFRelease(localErr);
     return key;
@@ -346,7 +270,6 @@ static SecKeyRef runSecKeyCreateWithDataAttempts(CFDataRef keyData, CFDictionary
         if (outError) *outError = localErr; else if (localErr) CFRelease(localErr);
         return key;
     }
-    writeLogLineLimited(g_errLogCount, 30, [NSString stringWithFormat:@"SecKeyCreateWithData -34018: %@", describeSecDictBrief(parameters)]);
 
     BOOL mod = NO;
     CFDictionaryRef s1 = copySanitizedSecDict(parameters, NO, YES, NULL, &mod);
@@ -373,7 +296,6 @@ static SecKeyRef runSecKeyCreateWithDataAttempts(CFDataRef keyData, CFDictionary
     }
     if (key) {
         g_kcRecoverCount.fetch_add(1);
-        writeLogLine(@"SecKeyCreateWithData recovered via fallback");
     }
     if (outError) *outError = localErr; else if (localErr) CFRelease(localErr);
     return key;
@@ -388,7 +310,6 @@ static OSStatus hook_SecKeyGeneratePair(CFDictionaryRef parameters, SecKeyRef *p
     OSStatus st = fn(parameters, publicKey, privateKey);
     if (st != errSecMissingEntitlement || !parameters) return st;
 
-    writeLogLineLimited(g_errLogCount, 30, [NSString stringWithFormat:@"SecKeyGeneratePair -34018: %@", describeSecDictBrief(parameters)]);
 
     BOOL mod = NO;
     CFDictionaryRef s1 = copySanitizedSecDict(parameters, NO, YES, NULL, &mod);
@@ -403,7 +324,6 @@ static OSStatus hook_SecKeyGeneratePair(CFDictionaryRef parameters, SecKeyRef *p
     }
     if (st != errSecMissingEntitlement) {
         g_kcRecoverCount.fetch_add(1);
-        writeLogLine([NSString stringWithFormat:@"SecKeyGeneratePair recovered via fallback -> st=%d", (int)st]);
     }
     return st;
 }
@@ -505,14 +425,11 @@ static void probeUsableAccessGroup(void) {
                     }
                 }
             }
-            writeLogLine([NSString stringWithFormat:@"Entitlements read OK: application-identifier=%@ keychain-access-groups=%@", appId ?: @"nil", kag ?: @"nil"]);
         }
     } else {
-        writeLogLine(@"No LC_CODE_SIGNATURE entitlements found in main executable");
     }
     if (appId && ![candidates containsObject:appId]) [candidates insertObject:appId atIndex:0];
 
-    writeLogLine([NSString stringWithFormat:@"Default keychain group probe status=%d (errSecItemNotFound=-25300 means usable)", (int)defSt]);
 
     int probedCount = 0;
     for (NSString *g in candidates) {
@@ -525,14 +442,11 @@ static void probeUsableAccessGroup(void) {
             (__bridge id)kSecReturnData: @NO
         };
         OSStatus st = rawCopy((__bridge CFDictionaryRef)q, NULL);
-        writeLogLine([NSString stringWithFormat:@"Probe candidate group '%@' -> st=%d", g, (int)st]);
         if (st != errSecMissingEntitlement) {
             g_usableAccessGroup = (CFStringRef)CFBridgingRetain(g);
-            writeLogLine([NSString stringWithFormat:@"Selected fallback access group: '%@'", g]);
             return;
         }
     }
-    writeLogLine(@"No specific fallback access group passed probe; using strip-group / strip-sync fallback only.");
 }
 
 #pragma mark - Data-section function pointer rebinding (NO code page modification)
@@ -560,73 +474,89 @@ static vm_prot_t protectionOfPage(vm_address_t pageAddr, BOOL *outOk) {
 
 static void rebindDataSectionPointers(const char *passLabel, SlotTarget *targets, size_t targetCount) {
     uint32_t imageCount = _dyld_image_count();
+    const vm_size_t pageSize = (vm_size_t)getpagesize();  // 16384 on arm64 iOS (never hardcode 4096)
+    if (!pageSize || (pageSize & (pageSize - 1))) return;
+    uint8_t *pageBuf = (uint8_t *)malloc(pageSize);
+    if (!pageBuf) return;
+
     for (uint32_t i = 0; i < imageCount; i++) {
-        const struct mach_header_64 *mh = (const struct mach_header_64 *)_dyld_get_image_header(i);
-        if (!mh) continue;
-        // Skip ourselves so our own internal pointer tables stay untouched
-        const char *imgName = _dyld_get_image_name(i);
-        if (imgName && strstr(imgName, "EncoreSideLoadFix")) continue;
-        if (mh->magic != MH_MAGIC_64) continue;
+        @autoreleasepool {
+            const struct mach_header_64 *mh = (const struct mach_header_64 *)_dyld_get_image_header(i);
+            if (!mh || mh->magic != MH_MAGIC_64) continue;
+            // Skip ourselves so our own internal pointer tables stay untouched
+            const char *imgName = _dyld_get_image_name(i);
+            if (imgName && strstr(imgName, "EncoreBaseEnv")) continue;
 
-        intptr_t slide = _dyld_get_image_vmaddr_slide(i);
-        size_t off = sizeof(struct mach_header_64);
-        for (uint32_t c = 0; c < mh->ncmds; c++) {
-            const struct load_command *lc = (const struct load_command *)((const uint8_t *)mh + off);
-            if (!lc || lc->cmdsize < 8) break;
-            if (lc->cmd == LC_SEGMENT_64) {
-                const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
-                bool isDataSeg = (strcmp(seg->segname, "__DATA") == 0 ||
-                                  strcmp(seg->segname, "__DATA_CONST") == 0 ||
-                                  strcmp(seg->segname, "__DATA_DIRTY") == 0);
-                if (isDataSeg) {
-                    unsigned long nsects = seg->nsects;
-                    const struct section_64 *sects = (const struct section_64 *)(seg + 1);
-                    for (unsigned long s = 0; s < nsects; s++) {
-                        const char *sn = sects[s].sectname;
-                        uint32_t sectType = (sects[s].flags & SECTION_TYPE);
-                        // Scan all data sections (covers __got, __la_symbol_ptr, chained fixup slots, __data, __const),
-                        // skip only literal string tables. Never touch __TEXT / code pages.
-                        bool scanSect = (sectType != S_CSTRING_LITERALS);
-                        if (!scanSect) continue;
-                        uintptr_t secStart = (uintptr_t)slide + (uintptr_t)sects[s].addr;
-                        uint64_t secSize = sects[s].size;
-                        if (!secStart || secSize < 8 || secSize > (256ULL << 20)) continue;
+            intptr_t slide = _dyld_get_image_vmaddr_slide(i);
+            uint32_t ncmds = mh->ncmds;
+            uint32_t sizeofcmds = mh->sizeofcmds;
+            if (ncmds > 8192 || sizeofcmds > (16U << 20)) continue;
 
-                        const vm_size_t pageSize = 4096;
-                        for (uintptr_t page = (secStart & ~(uintptr_t)(pageSize - 1)); page < secStart + secSize; page += pageSize) {
-                            uintptr_t lo = (page > secStart) ? page : secStart;
-                            uintptr_t hi = (page + pageSize < secStart + secSize) ? (page + pageSize) : (secStart + secSize);
-                            lo &= ~(uintptr_t)7;
-                            hi &= ~(uintptr_t)7;
-                            if (hi <= lo) continue;
+            size_t off = sizeof(struct mach_header_64);
+            size_t maxOff = sizeof(struct mach_header_64) + (size_t)sizeofcmds;
+            for (uint32_t c = 0; c < ncmds && off + sizeof(struct load_command) <= maxOff; c++) {
+                struct load_command lc;
+                memcpy(&lc, (const uint8_t *)mh + off, sizeof(lc));
+                if (lc.cmdsize < 8 || off + lc.cmdsize > maxOff) break;
+                if (lc.cmd == LC_SEGMENT_64 && lc.cmdsize >= sizeof(struct segment_command_64)) {
+                    struct segment_command_64 seg;
+                    memcpy(&seg, (const uint8_t *)mh + off, sizeof(seg));
+                    bool isDataSeg = (strcmp(seg.segname, "__DATA") == 0 ||
+                                      strcmp(seg.segname, "__DATA_DIRTY") == 0 ||
+                                      strcmp(seg.segname, "__DATA_CONST") == 0);
+                    unsigned long nsects = seg.nsects;
+                    if (isDataSeg && nsects > 0 && nsects <= 512 &&
+                        sizeof(struct segment_command_64) + (size_t)nsects * sizeof(struct section_64) <= lc.cmdsize) {
+                        const struct section_64 *sects = (const struct section_64 *)((const uint8_t *)mh + off + sizeof(struct segment_command_64));
+                        for (unsigned long s = 0; s < nsects; s++) {
+                            const char *sn = sects[s].sectname;
+                            // Only plain (non-PAC-authenticated) pointer sections. Never write raw pointers into __auth_got.
+                            bool scanSect = (strcmp(sn, "__got") == 0 ||
+                                             strcmp(sn, "__la_symbol_ptr") == 0 ||
+                                             strcmp(sn, "__nl_symbol_ptr") == 0 ||
+                                             strcmp(sn, "__data") == 0);
+                            if (!scanSect) continue;
 
-                            uint64_t buf[512];
-                            memset(buf, 0, sizeof(buf));
-                            vm_size_t outSize = 0;
-                            vm_size_t want = (vm_size_t)(pageSize < hi - (page & ~(uintptr_t)(pageSize - 1)) ? pageSize : hi - (page & ~(uintptr_t)(pageSize - 1)));
-                            kern_return_t kr = vm_read_overwrite(mach_task_self(), (vm_address_t)(page & ~(uintptr_t)(pageSize - 1)), want, (vm_offset_t)buf, &outSize);
-                            if (kr != KERN_SUCCESS || outSize == 0) continue;
+                            uintptr_t secStart = (uintptr_t)((int64_t)sects[s].addr + (int64_t)slide);
+                            uint64_t secSize = sects[s].size;
+                            if (!secStart || secSize < 8 || secSize > (256ULL << 20)) continue;
+                            uintptr_t secEnd = secStart + (uintptr_t)secSize;
+                            uintptr_t firstPage = secStart & ~(uintptr_t)(pageSize - 1);
 
-                            uintptr_t pageBase = page & ~(uintptr_t)(pageSize - 1);
-                            for (uintptr_t p = lo; p + 8 <= hi; p += 8) {
-                                size_t idx = (p - pageBase) / 8;
-                                if (idx >= 512) continue;
-                                uint64_t val = buf[idx];
-                                if (!val) continue;
-                                uint64_t clean = val & 0x0000FFFFFFFFFFFFULL;
-                                for (size_t t = 0; t < targetCount; t++) {
-                                    if (targets[t].origAddr == clean) {
-                                        // Verify & write under temporary RW protection on just this data page
-                                        BOOL ok = NO;
-                                        vm_prot_t oldProt = protectionOfPage((vm_address_t)p, &ok);
-                                        if (ok && (oldProt & VM_PROT_WRITE)) {
-                                            // Already writable (__DATA): direct atomic store
-                                            *(volatile uint64_t *)p = targets[t].replAddr;
+                            for (uintptr_t pageBase = firstPage; pageBase < secEnd; pageBase += (uintptr_t)pageSize) {
+                                vm_size_t outSize = 0;
+                                kern_return_t kr = vm_read_overwrite(mach_task_self(), (vm_address_t)pageBase, pageSize, (vm_offset_t)pageBuf, &outSize);
+                                if (kr != KERN_SUCCESS || outSize < pageSize) continue;
+
+                                uintptr_t lo = (pageBase > secStart) ? pageBase : secStart;
+                                uintptr_t hi = ((pageBase + (uintptr_t)pageSize) < secEnd) ? (pageBase + (uintptr_t)pageSize) : secEnd;
+                                lo = (lo + 7) & ~(uintptr_t)7;
+                                hi &= ~(uintptr_t)7;
+                                if (hi <= lo) continue;
+
+                                BOOL pageChecked = NO;
+                                BOOL pageWritable = NO;
+                                vm_prot_t oldProt = VM_PROT_READ;
+                                for (uintptr_t p = lo; p + 8 <= hi; p += 8) {
+                                    size_t idx = (size_t)((p - pageBase) / 8);
+                                    if (idx >= pageSize / 8) continue;
+                                    uint64_t val = ((const uint64_t *)pageBuf)[idx];
+                                    if (!val || val != (val & 0x0000FFFFFFFFFFFFULL)) continue;  // skip PAC-signed values
+                                    for (size_t t = 0; t < targetCount; t++) {
+                                        if (targets[t].origAddr != val) continue;
+                                        if (!pageChecked) {
+                                            pageChecked = YES;
+                                            BOOL ok = NO;
+                                            oldProt = protectionOfPage((vm_address_t)p, &ok);
+                                            pageWritable = (ok && (oldProt & VM_PROT_WRITE)) != 0;
+                                        }
+                                        if (pageWritable) {
+                                            __atomic_store_n((volatile uint64_t *)p, targets[t].replAddr, __ATOMIC_RELEASE);
                                             targets[t].count++;
                                         } else {
                                             kern_return_t pkr = vm_protect(mach_task_self(), (vm_address_t)pageBase, pageSize, FALSE, oldProt | VM_PROT_WRITE);
                                             if (pkr == KERN_SUCCESS) {
-                                                *(volatile uint64_t *)p = targets[t].replAddr;
+                                                __atomic_store_n((volatile uint64_t *)p, targets[t].replAddr, __ATOMIC_RELEASE);
                                                 targets[t].count++;
                                                 vm_protect(mach_task_self(), (vm_address_t)pageBase, pageSize, FALSE, oldProt);
                                             }
@@ -638,11 +568,11 @@ static void rebindDataSectionPointers(const char *passLabel, SlotTarget *targets
                         }
                     }
                 }
+                off += lc.cmdsize;
             }
-            off += lc->cmdsize;
-            if (off > mh->sizeofcmds) break;
         }
     }
+    free(pageBuf);
 
     int sum = 0;
     NSMutableString *detail = [NSMutableString string];
@@ -651,8 +581,6 @@ static void rebindDataSectionPointers(const char *passLabel, SlotTarget *targets
         sum += targets[t].count;
         targets[t].count = 0;
     }
-    writeLogLine([NSString stringWithFormat:@"Pointer rebinding pass '%s' totalReplaced=%d %@",
-                  [NSString stringWithUTF8String:passLabel].UTF8String, sum, detail]);
 }
 
 static void runAllRebindings(const char *passLabel) {
@@ -702,7 +630,6 @@ static NSURL *hook_containerURLForGroup(id self, SEL _cmd, NSString *groupID) {
         if (g_loggedGroups) [g_loggedGroups addObject:groupID];
         [g_logLock unlock];
         if (firstForGroup) {
-            writeLogLine([NSString stringWithFormat:@"App Group container returned nil for '%@'; fallback to sandbox dir %@", groupID, dir]);
         }
         return [NSURL fileURLWithPath:dir isDirectory:YES];
     }
@@ -714,10 +641,8 @@ static void installAppGroupHooks(void) {
         if (m) {
             g_origContainerURLIMP = method_getImplementation(m);
             method_setImplementation(m, (IMP)hook_containerURLForGroup);
-            writeLogLine(@"Installed NSFileManager containerURLForSecurityApplicationGroupIdentifier: fallback hook");
         }
     } @catch (NSException *e) {
-        writeLogLine([NSString stringWithFormat:@"installAppGroupHooks exception: %@", e.description]);
     }
 }
 
@@ -750,13 +675,11 @@ static void autoFirstFrameTick(int attemptIdx) {
             if (stopped) return;
             UIWindow *mw = findMainChatWindow();
             if (!mw || !mw.rootViewController || !mw.rootViewController.isViewLoaded) {
-                writeLogLine([NSString stringWithFormat:@"[firstFrame #%d] main window/rootVC not ready yet", attemptIdx]);
                 return;
             }
             UIView *rootV = mw.rootViewController.view;
             int totalViews = countSubviewsDeep(rootV, 0);
             if (totalViews <= 4) {
-                writeLogLine([NSString stringWithFormat:@"[firstFrame #%d] blank (views=%d), kick encoreWindowChange", attemptIdx, totalViews]);
                 if (!mw.isKeyWindow) [mw makeKeyWindow];
                 mw.hidden = NO;
                 [mw setNeedsLayout];
@@ -764,7 +687,6 @@ static void autoFirstFrameTick(int attemptIdx) {
                 void (*encWinChange)(void) = (void(*)(void))dlsym(RTLD_DEFAULT, "encoreWindowChange");
                 if (encWinChange) encWinChange();
             } else {
-                writeLogLine([NSString stringWithFormat:@"[firstFrame #%d] content rendered (views=%d). Auto-wakeup permanently stopped.", attemptIdx, totalViews]);
                 stopped = YES;
             }
         } @catch (...) {}
@@ -779,15 +701,7 @@ static void encoreSideLoadFixEntry(void) {
         g_logLock = [[NSLock alloc] init];
         g_loggedGroups = [NSMutableSet set];
 
-        NSString *dir = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/EncoreFix"];
-        [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
-        NSString *logFile = [dir stringByAppendingPathComponent:@"fix_log.txt"];
-        // Fresh log per launch so it never grows unbounded (small size only).
-        [[NSData data] writeToFile:logFile atomically:YES];
-        g_logPath = logFile.UTF8String;
 
-        writeLogLine(@"=== EncoreSideLoadFix v1.0 loaded (Keychain -34018 + AppGroup + first-frame fix) ===");
-        writeLogLine([NSString stringWithFormat:@"PID=%d bundleID=%@ home=%@", getpid(), NSBundle.mainBundle.bundleIdentifier ?: @"", NSHomeDirectory()]);
 
         // Ensure Security.framework is loaded and resolve original symbols once.
         void *secH = dlopen("/System/Library/Frameworks/Security.framework/Security", RTLD_LAZY | RTLD_LOCAL);
@@ -800,7 +714,7 @@ static void encoreSideLoadFixEntry(void) {
         g_orig_SecKeyGeneratePair = (OSStatus (*)(CFDictionaryRef, SecKeyRef *, SecKeyRef *))(secH ? dlsym(secH, "SecKeyGeneratePair") : dlsym(RTLD_DEFAULT, "SecKeyGeneratePair"));
 
         // Probe entitlements & usable access group (pure original calls).
-        @try { probeUsableAccessGroup(); } @catch (NSException *e) { writeLogLine([NSString stringWithFormat:@"probe exception: %@", e.description]); }
+        @try { probeUsableAccessGroup(); } @catch (NSException *e) {  }
 
         // Install App Group container fallback via ObjC runtime.
         installAppGroupHooks();
@@ -808,14 +722,14 @@ static void encoreSideLoadFixEntry(void) {
         // Immediate pointer rebinding pass + late passes on background thread (never block main).
         runAllRebindings("ctor");
 
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
             @autoreleasepool {
-                [NSThread sleepForTimeInterval:0.6];
-                runAllRebindings("late-0.6s");
+                [NSThread sleepForTimeInterval:0.8];
+                runAllRebindings("late-0.8s");
                 [NSThread sleepForTimeInterval:1.4];
-                runAllRebindings("late-2.0s");
-                [NSThread sleepForTimeInterval:3.0];
-                runAllRebindings("late-5.0s");
+                runAllRebindings("late-2.2s");
+                [NSThread sleepForTimeInterval:3.3];
+                runAllRebindings("late-5.5s");
             }
         });
 

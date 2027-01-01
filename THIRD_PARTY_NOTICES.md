@@ -16,6 +16,10 @@ Repository: <https://github.com/nildeveloper/Encore-Lite-IPA> (original project 
 
 The standalone app structure, local IPA file selection flow, in-app conversion pipeline and report UI in this repository originate as an adaptation of `nildeveloper/Encore-Lite-IPA` 0.1.2 (which itself adapted Encore-Lite 0.6.8, commit `dc1c54f9f6679ec875e6fdf70c6243b41ad0c339`) under **GPL-3.0**. Upstream `Encore-Lite-IPA` only supported iOS 16.x and iOS 17.0–17.3 standalone export; iOS 15 standalone support, TrollStore packaging and the visual/touch/sandbox compatibility shims in this repository are downstream additions maintained independently.
 
+### Target-embedded compatibility support library (`libEncoreBaseEnv.dylib`)
+
+In `0.5.x` builds, exported apps embed `libEncoreBaseEnv.dylib`, compiled from `ObjC/EncoreBaseEnv.mm` and `ObjC/OfficialVisualFix.mm` in this repository (linking only public system frameworks: Foundation, UIKit, Security, CoreFoundation, CoreGraphics, QuartzCore). Parts of the SVG baking and Graph refresh logic in `OfficialVisualFix.mm` derive from `px86-dev/Encore-Lite`'s `SymbolTransforms.m` and `shims/mobile/Graph.c` (GPL-3.0), adapted to run via pure data-slot binding without `MSHookFunction` / inline code patching. `ObjC/EncoreBaseEnv.mm` carries over the sandbox/App Group/Keychain fallback logic previously verified in `EncoreSideLoadFix.mm`.
+
 ## ZIPFoundation
 
 The Theos build uses an archived copy of the Swift source files from [ZIPFoundation 0.9.19](https://github.com/weichsel/ZIPFoundation/tree/0.9.19). The Xcode project resolves the same version through Swift Package Manager. Both builds include the [MIT license](Tools/Theos/Resources/ZIPFoundation-LICENSE.txt).

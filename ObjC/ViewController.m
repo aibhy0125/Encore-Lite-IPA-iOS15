@@ -26,7 +26,6 @@ static UIColor *TintColor(void) {
 
 @property (nonatomic, strong) UIView *resultCard;
 @property (nonatomic, strong) UILabel *summaryLabel;
-@property (nonatomic, strong) UILabel *logPreviewLabel;
 
 @property (nonatomic, strong) UIView *bottomBar;
 @property (nonatomic, strong) UIButton *exportButton;
@@ -104,7 +103,6 @@ static UIColor *TintColor(void) {
     [self buildInputCard];
     [self buildProgressCard];
     [self buildResultCard];
-    [self buildLogCard];
 
     self.cleanButton = [UIButton buttonWithType:UIButtonTypeSystem];
     [self.cleanButton setTitle:@"清理处理缓存" forState:UIControlStateNormal];
@@ -121,13 +119,8 @@ static UIColor *TintColor(void) {
     ]];
     [self.stack addArrangedSubview:wrap];
 
-    UILabel *note = [self labelWithText:@"巨魔 iOS 15 适配版 · 内置 0.6.12 · 每次转换自动更新官方最新组件"
-                                  style:UIFontTextStyleCaption2 color:UIColor.tertiaryLabelColor];
-    note.textAlignment = NSTextAlignmentCenter;
-    [self.stack addArrangedSubview:note];
 
     [self refresh];
-    [self refreshLogPreview];
     TraceLog(@"[UI] 首页 viewDidLoad 完成，targetAvailable=%d", self.targetAvailable);
 
     __weak typeof(self) weakSelf = self;
@@ -215,7 +208,7 @@ static UIColor *TintColor(void) {
     [self.recheckButton addTarget:self action:@selector(refresh) forControlEvents:UIControlEventTouchUpInside];
     [body addArrangedSubview:self.recheckButton];
 
-    UILabel *foot = [self labelWithText:@"每次转换自动查询官方源最新组件包并校验更新；慢网/离线或更新失败时自动跳过并使用本机最新组件（内置 0.6.12，15 秒无进度自动跳过）。"
+    UILabel *foot = [self labelWithText:@"已关闭在线组件更新检测，固定使用内置官方组件，全程本地处理不联网查询更新。"
                                   style:UIFontTextStyleCaption1 color:UIColor.secondaryLabelColor];
     [body addArrangedSubview:foot];
 }
@@ -402,7 +395,6 @@ static UIColor *TintColor(void) {
         dispatch_async(dispatch_get_main_queue(), ^{
             UIApplication.sharedApplication.idleTimerDisabled = NO;
             [self setBusyState:NO];
-            [self refreshLogPreview];
             if (result) {
                 self.resultIPA = result[@"ipa"];
                 self.resultReport = result[@"report"];
@@ -469,47 +461,6 @@ static UIColor *TintColor(void) {
     [self presentViewController:alert animated:YES completion:nil];
 }
 
-- (void)buildLogCard {
-    UIView *card = [self makeCardWithTitle:@"调试日志（闪退排查用）"];
-    UIStackView *body = [self bodyOf:card];
-
-    UILabel *tip = [self labelWithText:@"日志实时保存在“文件”App → 我的 iPhone → Encore IPA → encore_debug.log。闪退后重开 App 会自动提示上次崩在哪一步，也可以直接点下面按钮复制日志发给我。" style:UIFontTextStyleCaption1 color:UIColor.secondaryLabelColor];
-    [body addArrangedSubview:tip];
-
-    self.logPreviewLabel = [self labelWithText:@"" style:UIFontTextStyleCaption2 color:UIColor.secondaryLabelColor];
-    self.logPreviewLabel.font = [UIFont fontWithName:@"Menlo" size:10] ?: [UIFont systemFontOfSize:10];
-    [body addArrangedSubview:self.logPreviewLabel];
-
-    UIButton *copy = [self actionButton:@"复制完整调试日志" prominent:NO icon:@"doc.on.doc"];
-    [copy addTarget:self action:@selector(copyLogToClipboard) forControlEvents:UIControlEventTouchUpInside];
-    [body addArrangedSubview:copy];
-
-    UIButton *share = [self actionButton:@"分享日志文件" prominent:NO icon:@"square.and.arrow.up"];
-    [share addTarget:self action:@selector(shareLogFile) forControlEvents:UIControlEventTouchUpInside];
-    [body addArrangedSubview:share];
-
-    UIButton *ref = [self actionButton:@"刷新预览" prominent:NO icon:@"arrow.clockwise"];
-    [ref addTarget:self action:@selector(refreshLogPreview) forControlEvents:UIControlEventTouchUpInside];
-    [body addArrangedSubview:ref];
-
-    UIButton *clr = [self actionButton:@"清空日志" prominent:NO icon:@"trash"];
-    [clr addTarget:self action:@selector(clearLogAction) forControlEvents:UIControlEventTouchUpInside];
-    [body addArrangedSubview:clr];
-}
-
-- (void)refreshLogPreview {
-    NSString *all = TraceReadLogTail(6000);
-    NSArray *lines = [all componentsSeparatedByString:@"\n"];
-    NSUInteger n = lines.count;
-    NSUInteger start = n > 12 ? n - 12 : 0;
-    self.logPreviewLabel.text = [[lines subarrayWithRange:NSMakeRange(start, n - start)] componentsJoinedByString:@"\n"];
-}
-
-- (void)clearLogAction {
-    [[NSFileManager defaultManager] removeItemAtPath:TraceLogPath() error:nil];
-    TraceLog(@"=== 用户手动清空日志 ===");
-    [self refreshLogPreview];
-}
 
 - (void)copyLogQuietly {
     UIPasteboard.generalPasteboard.string = TraceReadLogTail(2000000);

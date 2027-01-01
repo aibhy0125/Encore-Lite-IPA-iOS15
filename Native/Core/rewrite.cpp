@@ -365,45 +365,6 @@ Bytes encore_shorten_header(Bytes d, uint64_t excess) {
     return d;
 }
 
-Bytes ensureMainLoadDylib(Bytes data, const std::string &path) {
-    uint32_t count = load<uint32_t>(data, 16), all = load<uint32_t>(data, 20);
-    bool found = false;
-    eachCommand(data, [&](uint32_t cmd, uint32_t length, uint64_t at) {
-        if ((cmd == LC_DYLIB || cmd == 0x80000018 || cmd == 0x8000001C) && length >= 24) {
-            uint32_t name = load<uint32_t>(data, at + 8);
-            if (name >= 24 && name < length && path == cstring(data, at + name)) found = true;
-        }
-    });
-    if (found) return data;
-    const uint32_t cmdSize = (uint32_t)((24 + path.size() + 1 + 7) & ~7ULL);
-    uint64_t firstData = encore_header_room(data);
-    if (32ULL + all + cmdSize > firstData) {
-        uint64_t need = (32ULL + all + cmdSize) - firstData + 64;
-        data = encore_shorten_header(std::move(data), need);
-        all = load<uint32_t>(data, 20);
-        firstData = encore_header_room(data);
-    }
-    uint64_t end = 32ULL + all;
-    if (end + cmdSize > firstData || end + cmdSize > data.size())
-        throw std::runtime_error("no header room for diagnostic LC_LOAD_DYLIB");
-    for (uint64_t i = end; i < end + cmdSize; i++) {
-        if (data[i] != 0) {
-            // Clear slack bytes inside header area when space is verified against firstData.
-        }
-    }
-    Bytes lc(cmdSize, 0);
-    store<uint32_t>(lc, 0, LC_DYLIB);
-    store<uint32_t>(lc, 4, cmdSize);
-    store<uint32_t>(lc, 8, 24);
-    store<uint32_t>(lc, 16, 0x10000);
-    store<uint32_t>(lc, 20, 0x10000);
-    memcpy(lc.data() + 24, path.data(), path.size());
-    memcpy(data.data() + end, lc.data(), cmdSize);
-    store<uint32_t>(data, 16, count + 1);
-    store<uint32_t>(data, 20, all + cmdSize);
-    return data;
-}
-
 Bytes encore_redirect_runtime(Bytes d, bool own) {
     static const std::map<std::string, std::string> names = {{"_swift_getGenericMetadata", "_$encoreGenericMetadata"}, {"_swift_getWitnessTable", "_$encoreWitnessTable"}};
     ImportTable table;
@@ -781,7 +742,7 @@ Bytes encore_rewrite_macho(Bytes original, const RewriteSettings &S, const Findi
     auto returnedTo = [&](const Import &e) -> std::string {
         const std::string &n = e.name;
         if (e.library != S.compatPath || reexported(n)) return "";
-        if (inExports(n)) {
+        if (inExports(n)) {     // also a name that both have and no list gives to ours, such as MusicLibrary.Error from iOS 16.4 on
             const std::string module = mangledModule(n);
             if (!S.forced.count(n) && !S.catalog.count(module + "\t" + n) && !known(found.missing, module, n))
                 for (auto &l : libs) if (isSystem(l) && encore_library_leaf(l) == module && sys.has(l, n)) return l;

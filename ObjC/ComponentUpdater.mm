@@ -848,6 +848,19 @@ NSDictionary<NSString *, NSString *> *EUResolveComponentAssets(NSString *key,
         }
     }
 
+    // Online component update check disabled (fixed offline build): always use verified built-in components,
+    // never contact repo.px86.dev and never pick cached online v* directories over the verified built-in set.
+    if (YES) {
+        TraceLog(@"在线组件更新检测已关闭，固定使用内置官方组件 %@，目录 %@", builtinVer, builtinAssets);
+        progress ? progress([NSString stringWithFormat:@"使用内置官方组件 %@（已关闭在线更新）", builtinVer], 0.07) : (void)0;
+        return @{
+            @"assets": builtinAssets,
+            @"version": builtinVer,
+            @"source": @"内置官方组件（离线固定）",
+            @"builtinVersion": builtinVer,
+        };
+    }
+
     // 3. Collect all locally available versions (built-in + previously downloaded online versions).
     struct LocalCand { std::string ver; NSString *dir; NSString *assets; std::string source; };
     std::vector<LocalCand> cands;

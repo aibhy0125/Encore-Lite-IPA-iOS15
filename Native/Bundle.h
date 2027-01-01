@@ -57,50 +57,6 @@ static Kind extensionKind(NSString *kind) {
     return Kind::unknown;
 }
 
-// iOS 15 cannot read Localizable.loctable; write legacy .strings / .stringsdict files next to it.
-static NSInteger writeOlderTexts15(NSString *app) {
-    NSFileManager *fm = NSFileManager.defaultManager;
-    NSInteger written = 0;
-    for (NSString *rel in filesBelow(app)) @autoreleasepool {
-        if (![rel.pathExtension isEqualToString:@"loctable"]) continue;
-        if ([rel hasPrefix:@"Frameworks/e/"] || [rel hasPrefix:@"Frameworks/encore-lite/"]) continue;
-        NSDictionary *all = [NSDictionary dictionaryWithContentsOfFile:[app stringByAppendingPathComponent:rel]];
-        if (![all isKindOfClass:NSDictionary.class]) continue;
-        NSString *folder = rel.stringByDeletingLastPathComponent, *name = rel.lastPathComponent.stringByDeletingPathExtension;
-        for (NSString *language in all) {
-            NSDictionary *texts = all[language];
-            if ([language isEqualToString:@"LocProvenance"] || [language containsString:@"/"] || ![texts isKindOfClass:NSDictionary.class]) continue;
-            NSMutableDictionary *plain = [NSMutableDictionary dictionary], *counted = [NSMutableDictionary dictionary];
-            for (id key in texts) {
-                id val = texts[key];
-                if ([val isKindOfClass:NSString.class]) plain[key] = val;
-                else if ([val isKindOfClass:NSDictionary.class]) counted[key] = val;
-            }
-            NSString *base = [folder stringByAppendingPathComponent:[language stringByAppendingPathExtension:@"lproj"]];
-            NSArray *candidates = @[];
-            NSMutableArray *items = [NSMutableArray array];
-            if (plain.count) [items addObject:@[ [base stringByAppendingPathComponent:[name stringByAppendingPathExtension:@"strings"]], plain ]];
-            if (counted.count) [items addObject:@[ [base stringByAppendingPathComponent:[name stringByAppendingPathExtension:@"stringsdict"]], counted ]];
-            candidates = items;
-            for (NSArray *pair in candidates) {
-                NSString *targetRel = pair[0];
-                NSDictionary *contents = pair[1];
-                NSString *full = [app stringByAppendingPathComponent:targetRel];
-                struct stat st;
-                if (lstat(full.fileSystemRepresentation, &st) == 0) continue; // never overwrite native texts
-                NSData *data = [NSPropertyListSerialization dataWithPropertyList:contents format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil];
-                if (!data) continue;
-                [fm createDirectoryAtPath:full.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
-                if ([data writeToFile:full atomically:YES]) {
-                    chmod(full.fileSystemRepresentation, 0644);
-                    written++;
-                }
-            }
-        }
-    }
-    return written;
-}
-
 static NSDictionary *prepare(NSString *app, uint32_t version) {
     // exportApp passes major.minor to makeStandalone, while lookup uses the full build.
     NSString *minimum = [NSString stringWithFormat:@"%u.%u", version >> 16, (version >> 8) & 255];
@@ -136,9 +92,7 @@ static NSDictionary *prepare(NSString *app, uint32_t version) {
         if (!final || final[@"UISupportedDevices"] || ELVersionNumber(final[@"MinimumOSVersion"]) > ELVersionNumber(minimum))
             fail(@"无法核对 %@ 的系统要求", path);
     }
-    NSInteger textsWritten = (version >> 16) == 15 ? writeOlderTexts15(app) : 0;
     return @{@"original_minimums":original, @"minimum_target":minimum, @"removed":removed,
-             @"device_restrictions_removed":restrictions, @"extension_points":statuses,
-             @"texts_written":@(textsWritten)};
+             @"device_restrictions_removed":restrictions, @"extension_points":statuses};
 }
 } // namespace bundle

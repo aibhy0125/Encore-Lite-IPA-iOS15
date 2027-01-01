@@ -27,7 +27,6 @@ struct Review {
     NSMutableDictionary *standIns = [NSMutableDictionary dictionary];
     NSMutableDictionary *missingSymbols = [NSMutableDictionary dictionary];
     NSMutableDictionary *swiftFieldsNamed = [NSMutableDictionary dictionary];
-    NSMutableDictionary *gaveCaches = [NSMutableDictionary dictionary];
     NSMutableDictionary *instructions = [NSMutableDictionary dictionary];
     size_t instructionsLeft = 0;
     int checkedPaths = 0;
@@ -116,14 +115,14 @@ struct Review {
     void compare(NSString *file, const ImportTable &before, const ImportTable &after, bool plainArm64) {
         if (before.entries.size() != after.entries.size()) {
             for (const auto &entry : before.entries)
-                if (!system.packs && plainArm64 && encore_is_swift_lookup(entry))
+                if (!system.runtimeHooks.empty() && plainArm64 && encore_is_swift_lookup(entry))
                     throw std::runtime_error("无法核对 Swift 类型解析入口，导入表长度发生变化");
             [incomparable addObject:file];
             return;
         }
         for (size_t i = 0; i < before.entries.size(); ++i) {
             const auto &original = before.entries[i], &now = after.entries[i];
-            if (system.packs) {
+            if (system.packs || system.key == "15") {
                 // The new runtime exports the original names too. Count both routes to the embedded library.
                 if (original.library == "/usr/lib/swift/libswiftCore.dylib" &&
                     filename(now.library) == filename(compat) && now.library.find("/e/") != std::string::npos) {
@@ -133,7 +132,7 @@ struct Review {
                         (now.name == original.name || now.name == "_$encoreWitnessTable");
                     if (generic || witness) packCalls++;
                 }
-            } else if (encore_is_swift_lookup(original)) {
+            } else if (!system.runtimeHooks.empty() && encore_is_swift_lookup(original)) {
                 if (!plainArm64) {
                     if (original.name.back() == '2') skippedABI++;
                 } else if (original.format == 0 && original.name.back() != '2' && now.library == original.library) {
@@ -205,7 +204,7 @@ struct Review {
     }
 
     NSDictionary *json() const {
-        NSString *swift = system.packs ?
+        NSString *swift = (system.packs || system.key == "15") ?
             [NSString stringWithFormat:@"Swift 泛型与协议调用转接 %d 项", packCalls] :
             [NSString stringWithFormat:@"Swift 类型解析转接 %d 项，其中新版入口 %d 项", lookups, versioned];
         NSString *summary = [NSString stringWithFormat:
@@ -214,14 +213,17 @@ struct Review {
         if (skippedABI) summary = [summary stringByAppendingFormat:@" 另有 %d 项新版入口因架构差异保留原调用。", skippedABI];
         if (instructionsLeft) summary = [summary stringByAppendingFormat:@" 仍有 %zu 条本机可能不支持的指令。", instructionsLeft];
         if (longHeaders.count) summary = [summary stringByAppendingFormat:@" %lu 个可执行文件的头部超过 16 KiB。", (unsigned long)longHeaders.count];
-        size_t givenTotal = 0;
-        for (NSNumber *n in gaveCaches.allValues) givenTotal += n.unsignedLongValue;
-        if (givenTotal) summary = [summary stringByAppendingFormat:@" 已为 %lu 个未改写二进制补齐 %lu 个 Swift 泛型缓存槽位。", (unsigned long)gaveCaches.count, (unsigned long)givenTotal];
-        return @{@"embedded_libraries":embedded, @"embedded_loads_checked":@(checkedPaths),
+        NSUInteger failedShaders = 0;
+        for (NSDictionary *item in shaders) failedShaders += [item[@"failed"] unsignedIntegerValue];
+        if (failedShaders) summary = [summary stringByAppendingFormat:@" %lu 个 Metal 函数转换失败。", (unsigned long)failedShaders];
+        if (incomparable.count) summary = [summary stringByAppendingFormat:@" %lu 个文件的导入表无法比对。", (unsigned long)incomparable.count];
+        const bool needsReview = strong || uncertain || loads.count || instructionsLeft || longHeaders.count ||
+                                 skippedABI || failedShaders || incomparable.count;
+        return @{@"requires_review":@(needsReview),
+                 @"embedded_libraries":embedded, @"embedded_loads_checked":@(checkedPaths),
                  @"oversized_headers":longHeaders, @"stand_ins":standIns, @"missing_symbols":missingSymbols,
                  @"summary":summary, @"output_images":images, @"newer_binary_minimums":newer,
                  @"component_key":text(system.key), @"swift_pack_redirects":@(packCalls), @"swift_fields_named":swiftFieldsNamed,
-                 @"swift_caches_given":gaveCaches,
                  @"swift_type_lookups":@{@"routed":@(lookups), @"version2_routed":@(versioned),
                                          @"version2_skipped_abi":@(skippedABI), @"classic_unchanged":@(classicUnchanged),
                                          @"runtime_verified":@NO},

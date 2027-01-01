@@ -81,9 +81,7 @@ Bytes encore_redirect_runtime(Bytes original, bool own);
 // How long the header is once the libraries in `paths` are loaded from there, and how long it can be.
 uint64_t encore_header_size(const Bytes &data, const std::map<std::string, std::string> &paths);
 uint64_t encore_header_room(const Bytes &data);
-// Ensures a load command for `path` is present in a Mach-O image (no-op if already loaded).
-Bytes ensureMainLoadDylib(Bytes data, const std::string &path);
-Bytes encore_shorten_header(Bytes data, uint64_t excess);
+Bytes encore_shorten_header(Bytes data, uint64_t excess);        // leaves out load commands that nothing needs
 bool encore_is_encrypted(const Bytes &data);
 // An asynchronous function that was missing is a stand-in under another name, so a library that has it later does not reach a program that is patched
 // already. Whether `exports` has one of those now: the table of symbols still says what was meant.

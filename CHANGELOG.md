@@ -1,6 +1,26 @@
 # 更新日志
 
-## 0.3.10（iOS 15 / TrollStore 分支）
+## 0.5.7（iOS 15 / TrollStore 分支，build 57）
+
+本版本属于基于 `nildeveloper/Encore-Lite-IPA` 0.1.2 独立演进的 iOS 15 适配分支，内置官方 `px86-dev/Encore-Lite` **0.6.12** 组件包（其中 `15/` 兼容库文件与官方 `0.6.14` 包内 `15/` 目录逐字节一致）。
+
+- **彻底移除 ElleKit 与非越狱 inline hook**：移除 `0.5.4`/`0.5.5` 引入的 `libellekit.dylib` 注入与 `get-task-allow` 特判，消除 `EA15` 经 `MSHookFunction` 改写 `libswiftCore` 代码页导致的启动 `SIGBUS`（`KERN_CODESIGN_ERROR 50`、`esr=0x8200000f`）闪退。保留 `0.5.5` 引入的**关闭在线组件更新检测**（固定离线使用内置组件）与干净界面。
+- **顶栏保守策略**：AutoNavBar 不再猜测文字/图片主动调用 `setNavigationBarHidden:YES` 隐藏导航栏（此前会把 SwiftUI 自绘的「提问 / Imagine」顶栏误判为空栏藏掉并持续压制），顶栏显隐交还系统，`≡` 等菜单行可正常显示；子页面返回与导航行为不受干扰。
+- **建议卡片第 3 行裁切适配（CardFit）**：放宽第 3 行高度/位置过滤条件（允许第 3 行已被压缩或排在当前卡片底边附近外侧），按第 1/2 行自然行高推算第 3 行完整高度；精准解除切在第 3 行中部的内部容器裁剪并同步撑开相关外层容器与背景层，遇到 `UIScrollView` 时增加 `contentSize` 并继续向上处理外层容器（不再提前中断）；撑开后按当前高度复核自动幂等停止。
+- 保持 `rewrite.cpp`、`EncoreBaseEnv.mm`、`SignFix.mm`、`ELBridge.mm`、`Components.xz` 等与 `0.5.2` 基线逐字节一致（32MB 主栈、原权限与 mobileprovision 合并、StringProcessing/Regex 离线防闪退补丁、不改目标 App 版本号）。
+
+### 0.5.1 – 0.5.6 演进摘要（供回溯）
+
+- `0.5.1`–`0.5.2`：放弃 `0.5.0` 临时替换的 nildeveloper 底座，回到原有 `rewrite.cpp` 转换链，恢复 `0.3.11` 防闪退补丁（`libswift_StringProcessing` 弱加载与 Regex 符号重定向）与 `0.3.10` 验证的 SVG 烘焙逻辑，并在 `SignFix`/`ELBridge` 落地 `LC_MAIN.stacksize = 32MB` 与原 entitlements + `embedded.mobileprovision` 合并。
+- `0.5.3`：合并 `OfficialVisualFix.mm` 进入 `libEncoreBaseEnv.dylib`（官方 SVG 烘焙纯数据重绑、`outputValueOnce` 定位写槽与重绑、`AutoNavBar` 与 `CardFit`），实测可正常启动 Grok。
+- `0.5.4`–`0.5.5`：尝试注入 ElleKit 以支持 hook 修复，引入非越狱代码页执行权限崩溃（`SIGBUS` 50）；`0.5.5` 同时加入了内置组件离线锁定（关闭在线组件更新检测）和界面精简。
+- `0.5.6`：彻底去除 ElleKit（恢复 `0.5.3` 干净 `ELBridge`/`SignFix`、删除 `ElleKitSafeBridge` 与 `get-task-allow` 特判），保留 `0.5.5` 离线锁定与界面精简；Graph 重绑增加基于 `__auth_stubs` 指令模拟与 `aut` 自验证的数据槽精确定位（仅限非可执行数据页）；因 AutoNavBar 时序问题导致 Grok 自定义顶栏整排被误藏，后在 `0.5.7` 修正。
+
+---
+
+## 历史版本
+
+## 0.3.10（iOS 15 / TrollStore 分支）（iOS 15 / TrollStore 分支）
 
 本版本属于基于 `nildeveloper/Encore-Lite-IPA` 0.1.2 独立演进的 iOS 15 适配分支，内置官方 `px86-dev/Encore-Lite` **0.6.12** 组件。
 
