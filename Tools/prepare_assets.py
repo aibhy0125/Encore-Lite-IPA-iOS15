@@ -1,0 +1,93 @@
+"""Package the pinned upstream Encore-Lite component sets (iOS 15 / 16 / 17.x)."""
+import argparse
+from hashlib import sha256
+import io
+import json
+import lzma
+from pathlib import Path
+import subprocess
+import tarfile
+from tempfile import TemporaryDirectory
+from zipfile import ZipFile, ZipInfo, ZIP_STORED
+
+ROOT = Path(__file__).resolve().parents[1]
+UPSTREAM = json.loads((ROOT / 'Native/Upstream.json').read_text())
+RELEASE = UPSTREAM['release']
+DEFAULT = ROOT.parent / f'Encore-Lite/encore-lite-{RELEASE}-official.deb'
+DEB_SHA256 = UPSTREAM['deb_sha256']
+KEYS = ('15', '16', '17.0', '17.1', '17.2', '17.3')
+COMMON = ('EncoreApps16.dylib', 'libswift_errno.dylib', 'libswift_signal.dylib', 'libswift_stdio.dylib')
+LEGACY = ('libswiftObservation.dylib', 'libswiftSynchronization.dylib', 'ImagePlayground', 'ContactProvider')
+
+
+def write_components(path, items):
+    # Keep similar binaries adjacent so a single 8 MiB XZ dictionary can reuse them.
+    raw = io.BytesIO()
+    with ZipFile(raw, 'w') as archive:
+        for name in sorted(items, key=lambda n: (n.rsplit('/', 1)[-1], n)):
+            entry = ZipInfo(name)
+            entry.external_attr = 0o100644 << 16
+            archive.writestr(entry, items[name], compress_type=ZIP_STORED)
+    payload = lzma.compress(raw.getvalue(), format=lzma.FORMAT_XZ, check=lzma.CHECK_CRC32, preset=6)
+    path.write_bytes(payload)
+    return sha256(payload).hexdigest(), raw.tell()
+
+
+def components(deb):
+    if sha256(deb.read_bytes()).hexdigest() != DEB_SHA256:
+        raise ValueError(f'Expected the official {RELEASE} iphoneos-arm64 package')
+    data = subprocess.check_output(['ar', '-p', str(deb), 'data.tar.xz'])
+    # Only export-capable hosts. Read the larger multi-OS archive once in file order.
+    wanted = {'./var/jb/Library/MobileSubstrate/DynamicLibraries/EncoreUIKit16.dylib':
+              '16/libraries/EncoreUIKit16.dylib'}
+    for key in KEYS:
+        suffix = '' if key == '16' else key + '/'
+        for item in COMMON + (LEGACY if key in ('15', '16') else ()):
+            wanted[f'./var/jb/usr/lib/encore-lite/{suffix}{item}'] = f'{key}/libraries/{item}'
+        for item in ('catalog.tsv', 'forced.txt', 'split-overlays.txt'):
+            wanted[f'./var/jb/usr/share/encore-lite/{suffix}{item}'] = f'{key}/config/{item}'
+    result = {}
+    with tarfile.open(fileobj=io.BytesIO(data), mode='r|xz') as archive:
+        for member in archive:
+            if member.name in wanted and member.isfile():
+                result[wanted.pop(member.name)] = archive.extractfile(member).read()
+    if wanted:
+        raise ValueError(f'Missing Encore-Lite components: {sorted(wanted.values())}')
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description='从官方 Encore-Lite deb 生成 Resources/Components.xz 与 Components.json')
+    parser.add_argument('--deb', type=Path, default=None, help='本地官方 Encore-Lite iphoneos-arm64 .deb 路径')
+    parser.add_argument('--download', action='store_true', help=f'自动从官方软件源下载 Encore-Lite {RELEASE} iphoneos-arm64 软件包（校验 SHA-256）')
+    args = parser.parse_args()
+    resources = ROOT / 'Resources'
+    deb = args.deb or DEFAULT
+    tmp_deb = None
+    if not deb.is_file() and args.download:
+        url = f'https://repo.px86.dev/debs/dev.px86.encore-lite_{RELEASE}_iphoneos-arm64.deb'
+        tmp_deb = TemporaryDirectory(prefix='encore_deb_')
+        deb = Path(tmp_deb.name) / f'encore-lite-{RELEASE}-official.deb'
+        print(f'正在下载官方组件包: {url}', flush=True)
+        subprocess.check_call(['curl', '-fL', '--retry', '3', '--connect-timeout', '15', '--max-time', '240', url, '-o', str(deb)])
+    if not deb.is_file():
+        parser.error(f'请用 --deb 指定 Encore-Lite {RELEASE} iphoneos-arm64 软件包，或加 --download 自动下载')
+    try:
+        items = components(deb.resolve())
+    finally:
+        if tmp_deb is not None:
+            tmp_deb.cleanup()
+    resources.mkdir(exist_ok=True)
+    with TemporaryDirectory(dir=ROOT) as temp:
+        work = Path(temp)
+        digest, size = write_components(work / 'Components.xz', items)
+        manifest = dict(package_version=RELEASE, component_keys=KEYS,
+                        components_hash=digest, archive_size=size)
+        (work / 'Components.json').write_text(json.dumps(manifest, indent=2) + '\n')
+        for name in ('Components.xz', 'Components.json'):
+            (work / name).replace(resources / name)
+    print('Components:', ', '.join(KEYS), 'files:', len(items))
+
+
+if __name__ == '__main__':
+    main()
