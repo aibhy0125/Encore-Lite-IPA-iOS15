@@ -92,6 +92,13 @@ bool encore_can_replace_stand_ins(const Bytes &d, const std::unordered_set<std::
 size_t encore_give_caches(Bytes &d);
 // Fields without a name get an empty one. Returns how many.
 size_t encore_name_fields(Bytes &d);
+// Pack conformances are straightened in the file (see rewrite.cpp) and their shapes kept in a
+// __TEXT,__enc_pack side table for libEncoreBaseEnv to read at launch, so the compat library
+// never rewrites descriptor pages while the app runs. headerReserve header bytes stay free for
+// load commands added later. An image whose side table does not fit is left completely alone
+// (straightened == 0, skipped counts its pack conformances) and keeps the lazy runtime pass.
+struct PackStraightenReport { size_t straightened = 0, skipped = 0, sideTableBytes = 0; bool sideTable = false; };
+PackStraightenReport encore_straighten_pack_conformances(Bytes &d, uint64_t headerReserve = 0);
 // Throws std::runtime_error when there are no fixups. Entries of a program with classic fixups can only be read (format 0).
 ImportTable encore_parse_imports(const Bytes &data);
 // Symbols a library passes on from another one, each by itself, through its table of exports (format 4: only the library can be changed).

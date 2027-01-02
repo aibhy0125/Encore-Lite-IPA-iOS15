@@ -531,6 +531,188 @@ size_t encore_name_fields(Bytes &d) {
     return named;
 }
 
+
+// Pack conformances (Swift 5.9 variadic generics) straightened at conversion time, so the compat
+// library never rewrites descriptor pages while the app runs (that lazy writeImage pass races other
+// threads scanning conformances and crashes Claude on TrollStore: KERN_PROTECTION_FAILURE).
+// The transform is the one in upstream packs.cpp straightenConformance, applied to file bytes:
+// shapes sit between the conditional requirements and the resilient witnesses / generic witness
+// table pattern / actor; those trailing words move down over the shapes, their relative pointers
+// grow by the shapes' size, and the pack count in the flags' top byte is cleared. iOS 15/16 then
+// reads the descriptor in the layout it expects, and the compat library's lazy pass sees a zero
+// pack count and skips the image entirely.
+// The shapes themselves are still needed at runtime to copy witness-table packs, so they are kept
+// in a new read-only __TEXT,__enc_pack section (read by libEncoreBaseEnv, see PackSideTable.mm):
+//   header: magic 'ENCP', version u16 = 1, header size u16 = 16, record count u32, total bytes u32
+//   record: descriptor offset from the Mach-O header u32, pack count u16, reserved u16,
+//           then pack count shape descriptors of 8 bytes each, verbatim
+// The section header goes into header padding (shortening the header first if needed, keeping
+// headerReserve bytes free for later load commands) and its data into zero padding at the end of
+// __TEXT. If either does not fit, nothing in the image is touched: the image keeps today's lazy
+// runtime behaviour instead of a half-straightened one.
+PackStraightenReport encore_straighten_pack_conformances(Bytes &d, uint64_t headerReserve) {
+    PackStraightenReport report;
+    if (!encore_is_macho(d) || encore_is_encrypted(d)) return report;
+    try {
+        struct Segment { uint64_t at, vmaddr, vmsize, fileoff, filesize; uint32_t cmdsize, nsects; std::string name; };
+        std::vector<Segment> segments;
+        uint64_t protoOffset = 0, protoSize = 0, protoAddr = 0, lastTextSectionEnd = 0;
+        bool already = false;
+        eachCommand(d, [&](uint32_t cmd, uint32_t size, uint64_t at) {
+            if (cmd != LC_SEGMENT) return;
+            const std::string name((const char *)d.data() + at + 8, strnlen((const char *)d.data() + at + 8, 16));
+            segments.push_back({at, load<uint64_t>(d, at + 24), load<uint64_t>(d, at + 32),
+                                load<uint64_t>(d, at + 40), load<uint64_t>(d, at + 48),
+                                size, load<uint32_t>(d, at + 64), name});
+            for (uint32_t i = 0, n = load<uint32_t>(d, at + 64); i < n && 72 + 80ULL * (i + 1) <= size; i++) {
+                const uint64_t section = at + 72 + 80ULL * i; const char *text = (const char *)d.data() + section;
+                const std::string called(text, strnlen(text, 16));
+                if (called == "__enc_pack") already = true;
+                if (name != "__TEXT") continue;
+                const uint64_t end = (uint64_t)load<uint32_t>(d, section + 48) + load<uint64_t>(d, section + 40);
+                if (load<uint32_t>(d, section + 48)) lastTextSectionEnd = std::max(lastTextSectionEnd, end);
+                if (called == "__swift5_proto") {
+                    protoAddr = load<uint64_t>(d, section + 32);
+                    protoSize = load<uint64_t>(d, section + 40);
+                    protoOffset = load<uint32_t>(d, section + 48);
+                }
+            }
+        });
+        if (already || !protoOffset || !protoSize || protoOffset > d.size() || protoSize > d.size() - protoOffset)
+            return report;
+        const Segment *text = nullptr;
+        uint64_t nextFileoff = 0;
+        for (auto &s : segments) {
+            if (s.name == "__TEXT") text = &s;
+            else if (s.filesize && s.fileoff > (text ? text->fileoff : 0))
+                nextFileoff = nextFileoff ? std::min(nextFileoff, s.fileoff) : s.fileoff;
+        }
+        if (!text) return report;
+        // nextFileoff above may have been computed before __TEXT was seen; redo it properly.
+        nextFileoff = 0;
+        for (auto &s : segments)
+            if (&s != text && s.filesize && s.fileoff > text->fileoff)
+                nextFileoff = nextFileoff ? std::min(nextFileoff, s.fileoff) : s.fileoff;
+
+        struct Record { uint64_t descOffset; uint32_t descFromHeader; uint32_t flags, packs, toWord, count, witnesses, pattern; };
+        std::vector<Record> records;
+        std::set<uint64_t> seen;
+        for (uint64_t at = protoOffset; at + 4 <= protoOffset + protoSize; at += 4) {
+            const int32_t reference = load<int32_t>(d, at);
+            if (!reference || reference & 1) continue;              // odd: a description in another image
+            const uint64_t entryAddr = protoAddr + (at - protoOffset);
+            const uint64_t descAddr = entryAddr + (uint64_t)(int64_t)(reference & ~3);
+            if (descAddr < text->vmaddr || descAddr - text->vmaddr > text->filesize ||
+                text->filesize - (descAddr - text->vmaddr) < 16) continue;
+            const uint64_t descOffset = text->fileoff + (descAddr - text->vmaddr);
+            if (!seen.insert(descOffset).second) continue;
+            const uint32_t flags = load<uint32_t>(d, descOffset + 12), packs = flags >> 24;
+            if (!packs) continue;
+            const uint32_t toWord = 4 + (flags >> 6 & 1) + 3 * (flags >> 8 & 0xff);
+            const uint64_t shapesAt = descOffset + 4ULL * toWord, fromAt = shapesAt + 8ULL * packs;
+            auto inside = [&](uint64_t offset, uint64_t length) {
+                return offset >= text->fileoff && offset - text->fileoff <= text->filesize &&
+                       length <= text->filesize - (offset - text->fileoff) && offset + length <= d.size();
+            };
+            if (!inside(shapesAt, 8ULL * packs) || !inside(fromAt, 4)) { report.skipped++; continue; }
+            // Shape sanity: kind is metadata (0) or witness table (1); a wild descriptor is left alone.
+            bool sane = true;
+            for (uint32_t i = 0; i < packs && sane; i++) {
+                const uint64_t shape = shapesAt + 8ULL * i;
+                sane = load<uint16_t>(d, shape) <= 1 && load<uint16_t>(d, shape + 2) < 256 &&
+                       load<uint16_t>(d, shape + 4) < 256;
+            }
+            const uint32_t resilient = flags >> 16 & 1 ? load<uint32_t>(d, fromAt) : 0;
+            const uint32_t witnesses = flags >> 16 & 1 ? 1 + 2 * resilient : 0;
+            const uint32_t pattern = flags >> 17 & 1 ? 3 : 0, actor = flags >> 19 & 1 ? 2 : 0;
+            const uint32_t count = witnesses + pattern + actor;
+            if (!sane || resilient > 2047 || count > 4096 || !inside(fromAt, 4ULL * count)) { report.skipped++; continue; }
+            if (descAddr - text->vmaddr > UINT32_MAX) { report.skipped++; continue; }
+            records.push_back({descOffset, (uint32_t)(descAddr - text->vmaddr), flags, packs,
+                               toWord, count, witnesses, pattern});
+        }
+        if (records.empty()) return report;
+
+        // Side-table blob.
+        uint64_t blobSize = 16;
+        for (auto &r : records) blobSize += 8 + 8ULL * r.packs;
+        blobSize = (blobSize + 7) & ~7ULL;
+        Bytes blob((size_t)blobSize, 0);
+        memcpy(blob.data(), "ENCP", 4);
+        auto put16 = [&](uint64_t at, uint16_t v) { memcpy(blob.data() + at, &v, 2); };
+        auto put32 = [&](uint64_t at, uint32_t v) { memcpy(blob.data() + at, &v, 4); };
+        put16(4, 1); put16(6, 16); put32(8, (uint32_t)records.size()); put32(12, (uint32_t)blobSize);
+        uint64_t writeAt = 16;
+        for (auto &r : records) {
+            put32(writeAt, r.descFromHeader); put16(writeAt + 4, (uint16_t)r.packs);
+            memcpy(blob.data() + writeAt + 8, d.data() + r.descOffset + 4ULL * r.toWord, 8ULL * r.packs);
+            writeAt += 8 + 8ULL * r.packs;
+        }
+
+        // Data placement: zero padding after the last __TEXT section, within the segment's
+        // mapped range and before the next segment's file data.
+        const uint64_t dataAt = (std::max(lastTextSectionEnd, text->fileoff) + 7) & ~7ULL;
+        uint64_t limit = std::min(text->fileoff + text->vmsize, (uint64_t)d.size());
+        if (nextFileoff) limit = std::min(limit, nextFileoff);
+        bool fits = dataAt >= text->fileoff && dataAt <= limit && blobSize <= limit - dataAt;
+        for (uint64_t i = 0; fits && i < blobSize; i++) fits = d[(size_t)(dataAt + i)] == 0;
+        if (!fits) { report.skipped += records.size(); return report; }
+
+        // Section header placement: 80 more header bytes, keeping headerReserve free.
+        auto headerFits = [&]() {
+            return 32ULL + load<uint32_t>(d, 20) + 80 + headerReserve <= encore_header_room(d);
+        };
+        if (!headerFits()) {
+            const uint64_t need = 32ULL + load<uint32_t>(d, 20) + 80 + headerReserve - encore_header_room(d);
+            d = encore_shorten_header(std::move(d), need);
+        }
+        if (!headerFits()) { report.skipped += records.size(); return report; }
+
+        // Re-find __TEXT (shortening may have moved its command; file data offsets are unchanged).
+        uint64_t textCmd = 0, textCmdSize = 0;
+        eachCommand(d, [&](uint32_t cmd, uint32_t size, uint64_t at) {
+            if (cmd == LC_SEGMENT && !strncmp((const char *)d.data() + at + 8, "__TEXT", 16))
+                textCmd = at, textCmdSize = size;
+        });
+        if (!textCmd) { report.skipped += records.size(); return report; }
+
+        // Write the blob, then insert the section header at the end of the __TEXT command.
+        memcpy(d.data() + dataAt, blob.data(), (size_t)blobSize);
+        const uint64_t insertAt = textCmd + textCmdSize, cmdsEnd = 32ULL + load<uint32_t>(d, 20);
+        memmove(d.data() + insertAt + 80, d.data() + insertAt, (size_t)(cmdsEnd - insertAt));
+        memset(d.data() + insertAt, 0, 80);
+        memcpy(d.data() + insertAt, "__enc_pack", 10);
+        memcpy(d.data() + insertAt + 16, "__TEXT", 6);
+        store<uint64_t>(d, insertAt + 32, text->vmaddr + (dataAt - text->fileoff));   // addr
+        store<uint64_t>(d, insertAt + 40, blobSize);                                  // size
+        store<uint32_t>(d, insertAt + 48, (uint32_t)dataAt);                          // offset
+        store<uint32_t>(d, insertAt + 52, 3);                                         // align 2^3
+        store<uint32_t>(d, textCmd + 4, (uint32_t)textCmdSize + 80);                  // cmdsize
+        store<uint32_t>(d, textCmd + 64, load<uint32_t>(d, textCmd + 64) + 1);        // nsects
+        store<uint32_t>(d, 20, load<uint32_t>(d, 20) + 80);                           // sizeofcmds
+        if (dataAt + blobSize > text->fileoff + text->filesize)
+            store<uint64_t>(d, textCmd + 48, dataAt + blobSize - text->fileoff);      // filesize
+
+        // Straighten each descriptor in place.
+        for (auto &r : records) {
+            const uint64_t toAt = r.descOffset + 4ULL * r.toWord, fromAt = toAt + 8ULL * r.packs;
+            const int32_t shift = (int32_t)(8 * r.packs);
+            for (uint32_t i = 0; i < r.count; i++) {
+                const int32_t word = load<int32_t>(d, fromAt + 4ULL * i);
+                const bool number = (r.witnesses && i == 0) || (r.pattern && i == r.witnesses);
+                store<int32_t>(d, toAt + 4ULL * i, number || !word ? word : word + shift);
+            }
+            store<uint32_t>(d, r.descOffset + 12, r.flags & 0x00ffffff);
+            report.straightened++;
+        }
+        report.sideTable = true;
+        report.sideTableBytes = (size_t)blobSize;
+        return report;
+    } catch (...) {
+        return PackStraightenReport{};
+    }
+}
+
 ImportTable encore_parse_imports(const Bytes &d) {
     if (load<uint32_t>(d, 0) != MAGIC) fail("not a thin arm64 Mach-O");
     ImportTable t; uint64_t fixups = 0;
