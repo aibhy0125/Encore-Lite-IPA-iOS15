@@ -71,6 +71,13 @@ def project():
     assert 'claude_touch_fix.log' in (ROOT / 'ObjC/ClaudeTouchFix.mm').read_text()
     assert 'local.encorelite.ipa15.test' in (ROOT / 'Tools/Theos/Resources/Info.plist').read_text()
     print('E1 touch fix: ClaudeTouchFix wired into BaseEnv, test bundle id present')
+    # Claude writeImage audit: trailing-flags staticization + runtime prewarm must stay wired.
+    assert (ROOT / 'ObjC/PackPrewarm.mm').is_file()
+    assert 'encore_staticize_pack_type_flags' in (ROOT / 'Native/Core/rewrite.cpp').read_text()
+    assert 'encore_staticize_pack_type_flags' in (ROOT / 'Native/ELBridge.mm').read_text()
+    assert 'ObjC/PackPrewarm.mm' in (ROOT / 'build_ios15_tipa.py').read_text()
+    assert 'claude_prewarm.log' in (ROOT / 'ObjC/PackPrewarm.mm').read_text()
+    print('Claude writeImage audit: trailing flags staticized, prewarm present')
     print('Xcode project and shared scheme:', len(source), 'sources and', len(resources), 'resources')
 
 
