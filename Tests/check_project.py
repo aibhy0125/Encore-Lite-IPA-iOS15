@@ -53,6 +53,12 @@ def project():
         assert sha256((ROOT / 'Native/Official' / path).read_bytes()).hexdigest() == digest, path
     package, = root['packageReferences']
     assert objs[package]['requirement']['version'] == '0.9.19'
+    # GPT logo fix: conversion-time Assets.car baking must stay wired in.
+    for rel in ('ObjC/CarBake.h', 'ObjC/CarBake.mm'):
+        assert (ROOT / rel).is_file(), rel
+    assert 'GPT logo fix' in (ROOT / 'ObjC/JobRunner.mm').read_text()
+    assert 'ObjC/CarBake.mm' in (ROOT / 'build_ios15_tipa.py').read_text()
+    print('GPT logo fix: CarBake sources and build wiring present')
     print('Xcode project and shared scheme:', len(source), 'sources and', len(resources), 'resources')
 
 
