@@ -27,6 +27,7 @@ struct Review {
     NSMutableDictionary *standIns = [NSMutableDictionary dictionary];
     NSMutableDictionary *missingSymbols = [NSMutableDictionary dictionary];
     NSMutableDictionary *swiftFieldsNamed = [NSMutableDictionary dictionary];
+    NSMutableDictionary *packStraightened = [NSMutableDictionary dictionary];
     NSMutableDictionary *instructions = [NSMutableDictionary dictionary];
     size_t instructionsLeft = 0;
     int checkedPaths = 0;
@@ -224,6 +225,7 @@ struct Review {
                  @"oversized_headers":longHeaders, @"stand_ins":standIns, @"missing_symbols":missingSymbols,
                  @"summary":summary, @"output_images":images, @"newer_binary_minimums":newer,
                  @"component_key":text(system.key), @"swift_pack_redirects":@(packCalls), @"swift_fields_named":swiftFieldsNamed,
+                 @"pack_conformances_straightened":packStraightened,
                  @"swift_type_lookups":@{@"routed":@(lookups), @"version2_routed":@(versioned),
                                          @"version2_skipped_abi":@(skippedABI), @"classic_unchanged":@(classicUnchanged),
                                          @"runtime_verified":@NO},

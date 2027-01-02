@@ -380,6 +380,17 @@ void embed(NSString *app, const std::string &assets, std::set<std::string> &used
             if (system.packs && rewrite) image.data = encore_redirect_runtime(std::move(image.data), false);
             // Finalize load commands before using spare __TEXT space on arm64e devices.
             review.recordInstructions(rel, encore_fit_processor(image.data, cpu));
+            // Straighten pack conformances in the file + __enc_pack side table, so the compat
+            // library never rewrites descriptor pages at runtime (Claude crash). The main
+            // executable still needs header room for the BaseEnv load command added below.
+            {
+                auto pack = encore_straighten_pack_conformances(
+                    image.data, [rel isEqualToString:executable] ? 96 : 0);
+                if (pack.straightened || pack.skipped)
+                    review.packStraightened[rel] = @{@"straightened":@(pack.straightened),
+                                                     @"skipped":@(pack.skipped),
+                                                     @"side_table_bytes":@(pack.sideTableBytes)};
+            }
             image.inspect();
             auto after = image.imports();
             review.compare(rel, before, after, encore_plain_arm64(image.data));
