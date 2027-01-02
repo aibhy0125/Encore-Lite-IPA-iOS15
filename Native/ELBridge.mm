@@ -390,6 +390,13 @@ void embed(NSString *app, const std::string &assets, std::set<std::string> &used
                     review.packStraightened[rel] = @{@"straightened":@(pack.straightened),
                                                      @"skipped":@(pack.skipped),
                                                      @"side_table_bytes":@(pack.sideTableBytes)};
+                auto typeFlags = encore_staticize_pack_type_flags(image.data);
+                if (typeFlags.packTypes || typeFlags.skipped)
+                    review.packTypeFlags[rel] = @{@"pack_types":@(typeFlags.packTypes),
+                                                  @"trailing_set":@(typeFlags.trailingSet),
+                                                  @"trailing_already":@(typeFlags.trailingAlready),
+                                                  @"method_table_classes":@(typeFlags.methodTableClasses),
+                                                  @"skipped":@(typeFlags.skipped)};
             }
             image.inspect();
             auto after = image.imports();
