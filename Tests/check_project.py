@@ -56,9 +56,16 @@ def project():
     # GPT logo fix: conversion-time Assets.car baking must stay wired in.
     for rel in ('ObjC/CarBake.h', 'ObjC/CarBake.mm'):
         assert (ROOT / rel).is_file(), rel
-    assert 'GPT logo fix' in (ROOT / 'ObjC/JobRunner.mm').read_text()
+    job_runner = (ROOT / 'ObjC/JobRunner.mm').read_text()
+    assert 'GPT logo fix' in job_runner
+    # ChatGPT only: baking must stay gated on the exact bundle ID, and the
+    # gate must precede the BakeAssetsCarsInApp call.
+    gate = 'isEqualToString:@"com.openai.chat"'
+    assert gate in job_runner, 'CarBake must be gated to com.openai.chat only'
+    assert job_runner.index(gate) < job_runner.index('BakeAssetsCarsInApp(appDir)')
+    assert job_runner.count('BakeAssetsCarsInApp(appDir)') == 1
     assert 'ObjC/CarBake.mm' in (ROOT / 'build_ios15_tipa.py').read_text()
-    print('GPT logo fix: CarBake sources and build wiring present')
+    print('GPT logo fix: CarBake sources, build wiring and com.openai.chat gate present')
     print('Xcode project and shared scheme:', len(source), 'sources and', len(resources), 'resources')
 
 
