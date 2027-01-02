@@ -275,16 +275,25 @@ NSMutableDictionary *prepareApp(NSString *app, uint32_t targetVersion, NSString 
 
             // GPT logo fix: bake Assets.car SVG transforms at conversion time
             // (main bundle + Frameworks/*.framework/*.bundle), before
-            // processApp packages the IPA. Non-fatal: per-file/per-slot
+            // processApp packages the IPA. ChatGPT ONLY: gated on the exact
+            // bundle ID com.openai.chat; every other app is left untouched
+            // (no Assets.car is even opened). Non-fatal: per-file/per-slot
             // failures are skipped inside BakeAssetsCarsInApp. Baked glyphs
             // have no <g transform> left, so runtime OfficialVisualFix will
             // not bake them again (no double-bake conflict).
-            progress(@"GPT logo fix：烘焙 Assets.car 图标", 0.22);
-            NSString *carBakeSummary = @"GPT logo fix: 未执行";
-            @try {
-                carBakeSummary = BakeAssetsCarsInApp(appDir) ?: carBakeSummary;
-            } @catch (NSException *ex) {
-                carBakeSummary = [NSString stringWithFormat:@"GPT logo fix: 烘焙异常已跳过 (%@)", ex.reason ?: ex.name];
+            NSString *targetBundleId = appDetails[@"bundle_id"];
+            NSString *carBakeSummary = nil;
+            if ([targetBundleId isEqualToString:@"com.openai.chat"]) {
+                progress(@"GPT logo fix：烘焙 Assets.car 图标", 0.22);
+                carBakeSummary = @"GPT logo fix: 未执行";
+                @try {
+                    carBakeSummary = BakeAssetsCarsInApp(appDir) ?: carBakeSummary;
+                } @catch (NSException *ex) {
+                    carBakeSummary = [NSString stringWithFormat:@"GPT logo fix: 烘焙异常已跳过 (%@)", ex.reason ?: ex.name];
+                }
+            } else {
+                carBakeSummary = [NSString stringWithFormat:@"GPT logo fix: 非 ChatGPT（bundle=%@），已跳过 Assets.car 烘焙",
+                                  targetBundleId.length ? targetBundleId : @"<unknown>"];
             }
             TraceLog(@"[GPT logo fix] car_bake: %@", carBakeSummary);
 

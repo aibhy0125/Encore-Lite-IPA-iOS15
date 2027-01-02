@@ -1,4 +1,6 @@
 // GPT logo fix: conversion-time Assets.car SVG baking (ChatGPT logo).
+// ChatGPT ONLY: the sole caller (JobRunner) gates on bundle ID
+// com.openai.chat; this is never invoked for any other app.
 #pragma once
 #include <Foundation/Foundation.h>
 
