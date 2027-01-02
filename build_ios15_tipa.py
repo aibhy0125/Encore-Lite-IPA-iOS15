@@ -76,6 +76,7 @@ be_cmd = [
     '-install_name', '@executable_path/Frameworks/libEncoreBaseEnv.dylib',
     str(REPO / 'ObjC/EncoreBaseEnv.mm'),
     str(REPO / 'ObjC/OfficialVisualFix.mm'),
+    str(REPO / 'ObjC/GPTForceFix.mm'),  # ChatGPT background black-screen: environment-invalidation experiment
     '-o', str(base_env_dylib),
     '-framework', 'Foundation', '-framework', 'UIKit', '-framework', 'Security',
     '-framework', 'CoreFoundation', '-framework', 'CoreGraphics', '-framework', 'QuartzCore',
