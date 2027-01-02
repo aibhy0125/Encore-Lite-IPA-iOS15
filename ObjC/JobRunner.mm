@@ -3,6 +3,7 @@
 #import "TraceLog.h"
 #import "ComponentUpdater.h"
 #import "SignFix.h"
+#import "CarBake.h"  // GPT logo fix
 #include "ZipIO.h"
 #include "Core/ipa.h"
 #include "Core/rewrite.h"
@@ -272,6 +273,21 @@ NSMutableDictionary *prepareApp(NSString *app, uint32_t targetVersion, NSString 
 
             NSMutableDictionary *appDetails = prepareApp(appDir, packed, &executable, removed);
 
+            // GPT logo fix: bake Assets.car SVG transforms at conversion time
+            // (main bundle + Frameworks/*.framework/*.bundle), before
+            // processApp packages the IPA. Non-fatal: per-file/per-slot
+            // failures are skipped inside BakeAssetsCarsInApp. Baked glyphs
+            // have no <g transform> left, so runtime OfficialVisualFix will
+            // not bake them again (no double-bake conflict).
+            progress(@"GPT logo fix：烘焙 Assets.car 图标", 0.22);
+            NSString *carBakeSummary = @"GPT logo fix: 未执行";
+            @try {
+                carBakeSummary = BakeAssetsCarsInApp(appDir) ?: carBakeSummary;
+            } @catch (NSException *ex) {
+                carBakeSummary = [NSString stringWithFormat:@"GPT logo fix: 烘焙异常已跳过 (%@)", ex.reason ?: ex.name];
+            }
+            TraceLog(@"[GPT logo fix] car_bake: %@", carBakeSummary);
+
             [fm createDirectoryAtPath:exportDir withIntermediateDirectories:YES attributes:nil error:&err];
             checkOk(!err, err, @"无法创建导出目录");
             NSString *inputName = [[inputPath lastPathComponent] stringByDeletingPathExtension];
@@ -326,7 +342,9 @@ NSMutableDictionary *prepareApp(NSString *app, uint32_t targetVersion, NSString 
             report[@"reference"] = @"device";
             report[@"probe"] = deviceProbe;
             report[@"application"] = appDetails;
-            report[@"pipeline"] = @"nildeveloper v0.1.3 offline Reference rewrite + 0.3.11 verified patches (Ma exclusion, /usr/lib/swift missing redirect, bundledLibraries) + upstream 0.6.12 EA15 auto-init + Keychain/AppGroup/firstFrame BaseEnv";
+            report[@"car_bake"] = carBakeSummary;  // GPT logo fix
+            report[@"gpt_logo_fix"] = carBakeSummary;  // GPT logo fix marker
+            report[@"pipeline"] = @"nildeveloper v0.1.3 offline Reference rewrite + 0.3.11 verified patches (Ma exclusion, /usr/lib/swift missing redirect, bundledLibraries) + upstream 0.6.12 EA15 auto-init + Keychain/AppGroup/firstFrame BaseEnv + GPT logo fix Assets.car baking";
             report[@"verification"] = @"Every Mach-O signed by 0.3.11 SignFix (original entitlements + mobileprovision merged, missing system libs weakened, ldid v0x20400 layout); IPA list, sizes and CRC checked";
             NSData *json = [NSJSONSerialization dataWithJSONObject:report options:NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys error:&err];
             NSString *tmpReport = [reportOut stringByAppendingPathExtension:@"tmp"];
