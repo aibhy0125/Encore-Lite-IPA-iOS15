@@ -65,6 +65,12 @@ def project():
     assert 'encore_straighten_pack_conformances' in (ROOT / 'Native/ELBridge.mm').read_text()
     assert 'ObjC/PackSideTable.mm' in (ROOT / 'build_ios15_tipa.py').read_text()
     print('Claude pack fix: straightening and side-table reader present')
+    # E1 touch fix: ControlTaps/HostHitTest/HostingNudge ported into BaseEnv, test bundle id.
+    assert (ROOT / 'ObjC/ClaudeTouchFix.mm').is_file()
+    assert 'ObjC/ClaudeTouchFix.mm' in (ROOT / 'build_ios15_tipa.py').read_text()
+    assert 'claude_touch_fix.log' in (ROOT / 'ObjC/ClaudeTouchFix.mm').read_text()
+    assert 'local.encorelite.ipa15.test' in (ROOT / 'Tools/Theos/Resources/Info.plist').read_text()
+    print('E1 touch fix: ClaudeTouchFix wired into BaseEnv, test bundle id present')
     print('Xcode project and shared scheme:', len(source), 'sources and', len(resources), 'resources')
 
 
