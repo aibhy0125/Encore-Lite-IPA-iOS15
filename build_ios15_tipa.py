@@ -77,6 +77,7 @@ be_cmd = [
     str(REPO / 'ObjC/EncoreBaseEnv.mm'),
     str(REPO / 'ObjC/OfficialVisualFix.mm'),
     str(REPO / 'ObjC/PackSideTable.mm'),  # __enc_pack side-table reader (Claude pack fix)
+    str(REPO / 'ObjC/ClaudeTouchFix.mm'),  # E1: ControlTaps + HostHitTest + HostingNudge in BaseEnv
     '-o', str(base_env_dylib),
     '-framework', 'Foundation', '-framework', 'UIKit', '-framework', 'Security',
     '-framework', 'CoreFoundation', '-framework', 'CoreGraphics', '-framework', 'QuartzCore',
