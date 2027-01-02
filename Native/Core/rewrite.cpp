@@ -713,6 +713,87 @@ PackStraightenReport encore_straighten_pack_conformances(Bytes &d, uint64_t head
     }
 }
 
+
+// Staticize the enableTrailingFlags writeImage site (see rewrite.h). Descriptor layout:
+// flags u32 (kind bits 0-4, generic bit 7, kind-specific bits 16-31; class HasVTable is
+// kind-specific bit 15, HasOverrideTable bit 14), fixed part 44 bytes (class) or 28
+// (struct/enum), then the type generic context header: instantiation cache rel32, default
+// instantiation pattern rel32, NumParams/NumRequirements/NumKeyArguments/Flags u16 each
+// (Flags hasTypePacks = 1, hasValues = 4 -- the field iOS 16 reads as extra-argument count).
+// The pattern is InstantiationFunction rel32, CompletionFunction rel32, PatternFlags u32
+// (hasExtraDataPattern bit 0, hasTrailingFlags bit 1, hasClassImmediateMembersPattern bit 2).
+PackTypeFlagsReport encore_staticize_pack_type_flags(Bytes &d) {
+    PackTypeFlagsReport report;
+    if (!encore_is_macho(d) || encore_is_encrypted(d)) return report;
+    try {
+        struct Segment { uint64_t vmaddr, filesize, fileoff; std::string name; };
+        std::vector<Segment> segments;
+        struct Section { uint64_t addr, size, offset; };
+        std::vector<Section> types;
+        eachCommand(d, [&](uint32_t cmd, uint32_t size, uint64_t at) {
+            if (cmd != LC_SEGMENT) return;
+            const std::string name((const char *)d.data() + at + 8, strnlen((const char *)d.data() + at + 8, 16));
+            segments.push_back({load<uint64_t>(d, at + 24), load<uint64_t>(d, at + 48),
+                                load<uint64_t>(d, at + 40), name});
+            if (name != "__TEXT") return;
+            for (uint32_t i = 0, n = load<uint32_t>(d, at + 64); i < n && 72 + 80ULL * (i + 1) <= size; i++) {
+                const uint64_t section = at + 72 + 80ULL * i; const char *text = (const char *)d.data() + section;
+                const std::string called(text, strnlen(text, 16));
+                if (called == "__swift5_types" || called == "__swift5_types2")
+                    types.push_back({load<uint64_t>(d, section + 32), load<uint64_t>(d, section + 40),
+                                     load<uint32_t>(d, section + 48)});
+            }
+        });
+        const Segment *text = nullptr;
+        for (auto &s : segments) if (s.name == "__TEXT") text = &s;
+        if (!text || types.empty()) return report;
+        auto fileOffset = [&](uint64_t addr, uint64_t length) -> uint64_t {
+            if (addr < text->vmaddr || addr - text->vmaddr > text->filesize ||
+                length > text->filesize - (addr - text->vmaddr)) return UINT64_MAX;
+            const uint64_t off = text->fileoff + (addr - text->vmaddr);
+            return off <= d.size() && length <= d.size() - off ? off : UINT64_MAX;
+        };
+        std::set<uint64_t> seenDescriptors, seenPatterns;
+        for (auto &section : types) {
+            if (!section.offset || section.offset > d.size() || section.size > d.size() - section.offset) continue;
+            for (uint64_t at = section.offset; at + 4 <= section.offset + section.size; at += 4) {
+                const int32_t reference = load<int32_t>(d, at);
+                if (!reference || reference & 1) continue;          // odd: another image
+                const uint64_t entryAddr = section.addr + (at - section.offset);
+                const uint64_t descAddr = entryAddr + (uint64_t)(int64_t)(reference & ~3);
+                const uint64_t desc = fileOffset(descAddr, 64);
+                if (desc == UINT64_MAX || !seenDescriptors.insert(desc).second) continue;
+                const uint32_t flags = load<uint32_t>(d, desc), kind = flags & 0x1f;
+                if (!(flags & 0x80) || kind < 16 || kind > 18) continue;   // generic nominal only
+                const uint64_t before = kind == 16 ? 44 : 28;
+                const uint16_t numParams = load<uint16_t>(d, desc + before + 8);
+                const uint16_t numKeys = load<uint16_t>(d, desc + before + 12);
+                const uint16_t genFlags = load<uint16_t>(d, desc + before + 14);
+                if (numParams > 255 || numKeys > 255) { report.skipped++; continue; }
+                if (!(genFlags & 0x5)) continue;                    // no packs, no values: own instantiation never runs
+                report.packTypes++;
+                if (kind == 16) {
+                    if (flags >> 30 & 0x3) report.methodTableClasses++;    // counted, not cleared (see header)
+                    continue;
+                }
+                const int32_t patternRef = load<int32_t>(d, desc + before + 4);
+                if (!patternRef) { report.skipped++; continue; }
+                const uint64_t patternAddr = descAddr + before + 4 + (uint64_t)(int64_t)patternRef;
+                const uint64_t pattern = fileOffset(patternAddr, 12);
+                if (pattern == UINT64_MAX) { report.skipped++; continue; }
+                if (!seenPatterns.insert(pattern).second) continue;
+                const uint32_t patternFlags = load<uint32_t>(d, pattern + 8);
+                if (patternFlags & 0x2) { report.trailingAlready++; continue; }
+                store<uint32_t>(d, pattern + 8, patternFlags | 0x2);
+                report.trailingSet++;
+            }
+        }
+        return report;
+    } catch (...) {
+        return PackTypeFlagsReport{};
+    }
+}
+
 ImportTable encore_parse_imports(const Bytes &d) {
     if (load<uint32_t>(d, 0) != MAGIC) fail("not a thin arm64 Mach-O");
     ImportTable t; uint64_t fixups = 0;

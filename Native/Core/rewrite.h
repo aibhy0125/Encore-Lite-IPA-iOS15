@@ -99,6 +99,17 @@ size_t encore_name_fields(Bytes &d);
 // (straightened == 0, skipped counts its pack conformances) and keeps the lazy runtime pass.
 struct PackStraightenReport { size_t straightened = 0, skipped = 0, sideTableBytes = 0; bool sideTable = false; };
 PackStraightenReport encore_straighten_pack_conformances(Bytes &d, uint64_t headerReserve = 0);
+// The other writeImage site in packs.cpp is changeFlags, reached from instantiate() via
+// enableTrailingFlags (struct/enum) and takeMethodTables (class). Trailing flags are a pure
+// file-byte change: for every pack/value generic struct/enum in __swift5_types, set
+// GenericMetadataPatternFlags.hasTrailingFlags (bit 1) in its default instantiation pattern,
+// exactly what markCanonical would do lazily at runtime. Class method tables are only counted:
+// clearing HasVTable/HasOverrideTable in the file would make the compat library's
+// takeMethodTables read no tables and install no methods, so that site needs the runtime
+// prewarm/record path (ObjC/PackPrewarm.mm) and is reported, not silently broken.
+struct PackTypeFlagsReport { size_t packTypes = 0, trailingSet = 0, trailingAlready = 0,
+                             methodTableClasses = 0, skipped = 0; };
+PackTypeFlagsReport encore_staticize_pack_type_flags(Bytes &d);
 // Throws std::runtime_error when there are no fixups. Entries of a program with classic fixups can only be read (format 0).
 ImportTable encore_parse_imports(const Bytes &data);
 // Symbols a library passes on from another one, each by itself, through its table of exports (format 4: only the library can be changed).
