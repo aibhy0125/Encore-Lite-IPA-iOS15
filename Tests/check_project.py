@@ -59,6 +59,12 @@ def project():
     assert 'GPT logo fix' in (ROOT / 'ObjC/JobRunner.mm').read_text()
     assert 'ObjC/CarBake.mm' in (ROOT / 'build_ios15_tipa.py').read_text()
     print('GPT logo fix: CarBake sources and build wiring present')
+    # Claude pack fix: conversion-time straightening + __enc_pack side table must stay wired in.
+    assert (ROOT / 'ObjC/PackSideTable.mm').is_file()
+    assert 'encore_straighten_pack_conformances' in (ROOT / 'Native/Core/rewrite.cpp').read_text()
+    assert 'encore_straighten_pack_conformances' in (ROOT / 'Native/ELBridge.mm').read_text()
+    assert 'ObjC/PackSideTable.mm' in (ROOT / 'build_ios15_tipa.py').read_text()
+    print('Claude pack fix: straightening and side-table reader present')
     print('Xcode project and shared scheme:', len(source), 'sources and', len(resources), 'resources')
 
 
