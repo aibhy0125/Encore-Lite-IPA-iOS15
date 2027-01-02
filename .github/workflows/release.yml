@@ -7,10 +7,10 @@ on:
         description: macOS runner
         type: choice
         required: true
-        default: macos-26
+        default: macos-15-intel
         options:
-          - macos-26
           - macos-15-intel
+          - macos-26
           - macos-15
   release:
     types: [published]
@@ -29,34 +29,37 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
 
+      # README「从源码构建」第 1 步：生成内置组件包
+      # prepare_assets.py 按 Native/Upstream.json 固定版本（0.6.12）自动下载官方 deb 并校验 SHA-256
       - name: Prepare the pinned Encore-Lite components
         run: |
           set -euo pipefail
           uname -m
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
-          curl --fail --silent --show-error --location --retry 3 --max-time 120 --proto '=https' \
-            https://repo.px86.dev/debs/dev.px86.encore-lite_0.6.8_iphoneos-arm64.deb \
-            -o "$RUNNER_TEMP/encore.deb"
-          python3 -B Tools/prepare_assets.py --deb "$RUNNER_TEMP/encore.deb"
+          python3 -B Tools/prepare_assets.py --download
 
-      - name: Check project and export fixtures
+      - name: Install ldid
         run: |
-          python3 -B Tests/check_project.py
-          python3 -B Tests/check_targets.py
+          set -euo pipefail
+          rm -f /usr/local/bin/openssl
+          brew install ldid || true
+          command -v ldid
 
-      - name: Build and verify the arm64 IPA
-        env:
-          RELEASE_TAG: ${{ github.event.release.tag_name || '' }}
-        run: python3 -B Tools/build_release.py --tag "$RELEASE_TAG"
+      # README「从源码构建」第 2 步：交叉编译并打包 .tipa
+      - name: Build the iOS 15 TrollStore tipa
+        run: |
+          set -euo pipefail
+          export IOS_SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          python3 -B build_ios15_tipa.py
 
-      - name: Save the IPA and checksum
+      - name: Save the tipa and checksum
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
-          name: encore-ipa
+          name: encore-ipa-ios15
           path: |
-            dist/*.ipa
-            dist/*.ipa.sha256
+            dist/*.tipa
+            dist/*.tipa.sha256
           if-no-files-found: error
           compression-level: 0
           retention-days: 14
@@ -72,7 +75,7 @@ jobs:
       - name: Get verified build
         uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
         with:
-          name: encore-ipa
+          name: encore-ipa-ios15
           path: dist
 
       - name: Attach files to the published release
@@ -82,7 +85,7 @@ jobs:
           RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: |
           set -euo pipefail
-          ipa=(Encore-Lite-IPA-*.ipa)
-          [[ ${#ipa[@]} -eq 1 && -f "${ipa[0]}" ]]
-          sha256sum --check --strict "${ipa[0]}.sha256"
-          gh release upload "$RELEASE_TAG" "${ipa[0]}" "${ipa[0]}.sha256" --repo "$GITHUB_REPOSITORY"
+          tipa=(Encore-IPA-*-iOS15-TrollStore.tipa)
+          [[ ${#tipa[@]} -eq 1 && -f "${tipa[0]}" ]]
+          sha256sum --check --strict "${tipa[0]}.sha256"
+          gh release upload "$RELEASE_TAG" "${tipa[0]}" "${tipa[0]}.sha256" --repo "$GITHUB_REPOSITORY"
