@@ -55,9 +55,13 @@ if (TC / 'lib').is_dir():
 
 COMMON = [
     '--target=arm64-apple-ios15.0', '-isysroot', SDK, f'-B{TC}/bin',
-    '-O2', '-fobjc-arc', '-std=c++17', '-stdlib=libc++', '-fuse-ld=lld', '-Wno-deprecated-declarations',
+    '-O2', '-fobjc-arc', '-std=c++17', '-stdlib=libc++', '-Wno-deprecated-declarations',
     f'-I{REPO}/Native', f'-I{REPO}/Native/Core', f'-I{REPO}/ObjC',
 ]
+
+# GPT logo fix build note: -fuse-ld=lld is Linux-only; macOS Apple clang rejects it.
+if sys.platform != 'darwin':
+    COMMON.append('-fuse-ld=lld')
 
 def run_cmd(cmd, logname):
     r = subprocess.run(cmd, capture_output=True, text=True, env=env)
@@ -68,7 +72,7 @@ def run_cmd(cmd, logname):
 base_env_dylib = BUILD / 'BaseEnv' / 'libEncoreBaseEnv.dylib'
 be_cmd = [
     CLANGXX, '--target=arm64-apple-ios15.0', '-isysroot', SDK, f'-B{TC}/bin',
-    '-O2', '-fobjc-arc', '-std=c++17', '-stdlib=libc++', '-Wno-deprecated-declarations', '-fuse-ld=lld', '-dynamiclib',
+    '-O2', '-fobjc-arc', '-std=c++17', '-stdlib=libc++', '-Wno-deprecated-declarations', '-dynamiclib',
     '-install_name', '@executable_path/Frameworks/libEncoreBaseEnv.dylib',
     str(REPO / 'ObjC/EncoreBaseEnv.mm'),
     str(REPO / 'ObjC/OfficialVisualFix.mm'),
@@ -76,6 +80,8 @@ be_cmd = [
     '-framework', 'Foundation', '-framework', 'UIKit', '-framework', 'Security',
     '-framework', 'CoreFoundation', '-framework', 'CoreGraphics', '-framework', 'QuartzCore',
 ]
+if sys.platform != 'darwin':
+    be_cmd.insert(1, '-fuse-ld=lld')
 rc, out, err = run_cmd(be_cmd, 'BaseEnv_build.log')
 if rc != 0:
     print('libEncoreBaseEnv.dylib build FAILED:\n', err[-8000:])
@@ -90,7 +96,7 @@ CPP_SRCS = [
 MM_SRCS = [
     ('Native/Image.cpp', True), ('Native/Target.mm', False), ('Native/ELBridge.mm', False),
     ('ObjC/ZipIO.mm', False), ('ObjC/SignFix.mm', False), ('ObjC/ComponentUpdater.mm', False),
-    ('ObjC/JobRunner.mm', False),
+    ('ObjC/JobRunner.mm', False), ('ObjC/CarBake.mm', False),  # GPT logo fix
 ]
 M_SRCS = ['ObjC/TraceLog.m', 'ObjC/ViewController.m', 'ObjC/AppDelegate.m', 'ObjC/main.m']
 
