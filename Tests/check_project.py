@@ -66,6 +66,15 @@ def project():
     assert job_runner.count('BakeAssetsCarsInApp(appDir)') == 1
     assert 'ObjC/CarBake.mm' in (ROOT / 'build_ios15_tipa.py').read_text()
     print('GPT logo fix: CarBake sources, build wiring and com.openai.chat gate present')
+    # GPT force experiment: source present, wired into BaseEnv, gated to
+    # ChatGPT, and the branch-test bundle ID carries the .test suffix.
+    force = (ROOT / 'ObjC/GPTForceFix.mm').read_text()
+    assert 'com.openai.chat' in force, 'GPTForceFix must be gated to com.openai.chat'
+    assert 'additionalSafeAreaInsets' in force and 'GPT_FORCE_DISABLE' in force
+    assert 'ObjC/GPTForceFix.mm' in (ROOT / 'build_ios15_tipa.py').read_text()
+    plist = (ROOT / 'Tools/Theos/Resources/Info.plist').read_text()
+    assert 'local.encorelite.ipa15.test' in plist, 'branch test bundle must end .test'
+    print('GPT force fix: source, BaseEnv wiring, gate and .test bundle present')
     print('Xcode project and shared scheme:', len(source), 'sources and', len(resources), 'resources')
 
 
